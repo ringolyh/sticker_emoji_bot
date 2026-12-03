@@ -1,23 +1,25 @@
 """
 Sticker → Custom Emoji Bot
 第 1 階段：接收 Sticker / 貼圖連結，讀取並回報貼圖套件資料。
-第 2 階段（測試）：下載並試轉套件頭 3 張貼圖，回報檔案大小 / 尺寸，然後清理暫存。
+第 2 階段：下載並轉換貼圖做 Custom Emoji 規格（converter.py）。
+第 3 階段：轉換整套貼圖並上架做 Custom Emoji 套件（emoji_uploader.py）。
 
-main.py 只負責：載入設定、接收 Telegram 訊息同指令、回覆用戶。
-（下載 / 轉檔邏輯喺 converter.py；第 3 階段建立 Emoji 套件會放喺獨立模組。）
+main.py 只負責：載入設定、接收 Telegram 訊息同指令、串連流程、回覆用戶。
 """
 
+import asyncio
 import html
 import logging
 import os
 import re
 import sys
+import time
 from collections import Counter
 
 from dotenv import load_dotenv
-from telegram import Sticker, StickerSet, Update
+from telegram import Message, Sticker, StickerSet, Update
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -27,6 +29,7 @@ from telegram.ext import (
 )
 
 import converter
+import emoji_uploader
 
 # ---------------------------------------------------------------------------
 # 設定
@@ -58,9 +61,6 @@ FORMAT_LABELS = {
     "animated": "✨ 向量動畫 (.tgs)",
     "static": "🖼 靜態 (.webp)",
 }
-
-# 第 2 階段測試：每次試轉幾多張
-TEST_CONVERT_COUNT = 3
 
 STICKER_TYPE_LABELS = {
     "regular": "一般貼圖",
@@ -133,84 +133,146 @@ async def reply_with_set_info(update: Update, context: ContextTypes.DEFAULT_TYPE
         await status.edit_text(f"⚠️ Telegram API 發生錯誤：{e}")
         return
 
-    # 存低畀之後第 2 / 3 階段使用
-    context.user_data["last_set_name"] = sticker_set.name
-
     logger.info(
-        "User %s 查詢套件 %s（%d 張）",
+        "User %s 開始轉換套件 %s（%d 張）",
         update.effective_user.id if update.effective_user else "?",
         sticker_set.name,
         len(sticker_set.stickers),
     )
-    await status.edit_text(
-        build_set_summary(sticker_set),
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
+    await convert_and_upload(
+        update,
+        context,
+        status,
+        stickers=list(sticker_set.stickers),
+        source_name=sticker_set.name,
+        source_title=sticker_set.title,
+        header=build_set_summary(sticker_set),
     )
 
-    # 第 2 階段測試：試轉頭幾張
-    await run_test_conversion(update, context, sticker_set.stickers[:TEST_CONVERT_COUNT])
+
+class ProgressMessage:
+    """喺同一條訊息即時更新進度；限制編輯頻率，避免觸發 Telegram rate limit。"""
+
+    MIN_INTERVAL = 2.0  # 秒
+
+    def __init__(self, message: Message, header: str):
+        self.message = message
+        self.header = header
+        self._last_edit = 0.0
+        self._last_text = ""
+
+    async def update(self, body: str, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_edit < self.MIN_INTERVAL:
+            return
+        text = f"{self.header}\n\n{body}" if self.header else body
+        if text == self._last_text:
+            return
+        try:
+            await self.message.edit_text(
+                text, parse_mode=ParseMode.HTML, disable_web_page_preview=True
+            )
+        except RetryAfter as e:
+            logger.info("進度訊息觸發頻率限制，略過今次更新（%s）", e)
+            if force:
+                await asyncio.sleep(emoji_uploader._retry_seconds(e) + 1)
+                await self.update(body, force=True)
+            return
+        except BadRequest as e:
+            if "not modified" not in str(e).lower():
+                logger.warning("更新進度訊息失敗：%s", e)
+        self._last_edit = time.monotonic()
+        self._last_text = text
 
 
-def format_result_line(no: int, result: "converter.ConversionResult") -> str:
-    """將單張轉檔結果整理成一行回覆（HTML）。"""
-    icon = "✅" if result.ok else "❌"
-    line = (
-        f"{icon} <b>第 {no} 張</b> {FORMAT_LABELS[result.fmt]}\n"
-        f"    大小：<b>{result.size_kb:.1f} KB</b>｜尺寸：<b>{result.width}x{result.height}</b> px"
-    )
-    if result.duration is not None:
-        line += f"｜長度：{result.duration:.2f}s"
-    if result.notes:
-        line += "\n    " + html.escape("；".join(result.notes))
-    if result.issues:
-        line += "\n    ⚠️ " + html.escape("；".join(result.issues))
-    return line
+def progress_bar(done: int, total: int, width: int = 12) -> str:
+    filled = round(width * done / total) if total else width
+    return "▓" * filled + "░" * (width - filled)
 
 
-async def run_test_conversion(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, stickers: list[Sticker]
+async def convert_and_upload(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    status: Message,
+    stickers: list[Sticker],
+    source_name: str,
+    source_title: str,
+    header: str = "",
 ) -> None:
-    """下載並試轉指定貼圖（通常係套件頭 3 張），回報結果，最後清理暫存檔。"""
-    if not stickers:
+    """完整流程：逐張下載 → 轉檔 → 上傳；完成後回覆 addemoji 連結，並清理暫存。"""
+    user = update.effective_user
+    if context.user_data.get("busy"):
+        await status.edit_text("⏳ 你上一個套件仲處理緊，請等佢完成先再傳新嘅。")
         return
+    context.user_data["busy"] = True
 
-    progress = await update.effective_message.reply_text(
-        f"⚙️ 開始試轉 {len(stickers)} 張貼圖…"
-    )
+    total = min(len(stickers), emoji_uploader.MAX_EMOJI_PER_SET)
+    stickers = stickers[:total]
+    progress = ProgressMessage(status, header)
     job_dir = converter.create_job_dir()
-    lines: list[str] = []
-    all_ok = True
+    failures: list[str] = []
 
     try:
+        bot_username = (await context.bot.get_me()).username
+        uploader = emoji_uploader.EmojiUploader(
+            context.bot,
+            user_id=user.id,
+            set_name=emoji_uploader.generate_set_name(source_name, bot_username),
+            title=emoji_uploader.build_title(source_title),
+        )
+        await progress.update(f"⚙️ 準備開始處理 {total} 張…", force=True)
+
         for no, sticker in enumerate(stickers, start=1):
-            await progress.edit_text(f"⚙️ 轉換緊第 {no}/{len(stickers)} 張…")
+            await progress.update(
+                f"⏳ 處理中 {no}/{total}…\n"
+                f"{progress_bar(no - 1, total)}\n"
+                f"✅ 成功 {uploader.count}｜❌ 失敗 {len(failures)}"
+            )
+            # 1) 下載 + 轉檔
             try:
                 result = await converter.download_and_convert(
                     context.bot, sticker, job_dir, no
                 )
+                if not result.ok:
+                    raise converter.ConversionError("；".join(result.issues))
             except (converter.ConversionError, TelegramError, OSError) as e:
                 logger.warning("第 %d 張轉檔失敗：%s", no, e)
-                all_ok = False
-                lines.append(
-                    f"❌ <b>第 {no} 張</b> {FORMAT_LABELS[sticker_format(sticker)]}\n"
-                    f"    轉檔失敗：{html.escape(str(e))}"
-                )
+                failures.append(f"第 {no} 張轉檔失敗：{e}")
                 continue
-            all_ok &= result.ok
-            lines.append(format_result_line(no, result))
+
+            # 2) 上傳（第一張會建立套件）
+            try:
+                await uploader.add(result, sticker.emoji)
+            except (TelegramError, emoji_uploader.UploadError) as e:
+                logger.warning("第 %d 張上傳失敗：%s", no, e)
+                failures.append(f"第 {no} 張上傳失敗：{e}")
+            finally:
+                result.path.unlink(missing_ok=True)  # 上傳完即刻刪，慳空間
+
+        # 3) 最終報告
+        if uploader.created:
+            text = (
+                "🎉 <b>Custom Emoji 套件建立完成！</b>\n\n"
+                f"<b>標題：</b>{html.escape(uploader.title)}\n"
+                f"✅ 成功：{uploader.count} 張｜❌ 失敗：{len(failures)} 張\n\n"
+                f'👉 <a href="{uploader.link}">{uploader.link}</a>'
+            )
+        else:
+            text = "❌ <b>建立套件失敗</b>，冇任何貼圖成功上傳。"
+        if failures:
+            shown = "\n".join(f"• {html.escape(f)}" for f in failures[:10])
+            more = f"\n…仲有 {len(failures) - 10} 個" if len(failures) > 10 else ""
+            text += f"\n\n<b>失敗詳情：</b>\n{shown}{more}"
+
+        progress.header = ""
+        await progress.update(text, force=True)
+    except Exception:
+        logger.exception("轉換 / 上傳流程出錯")
+        progress.header = ""
+        await progress.update("⚠️ 處理途中發生未預期錯誤，請稍後再試。", force=True)
     finally:
         converter.cleanup_job(job_dir)
-
-    footer = (
-        "🎉 全部符合 Custom Emoji 規格！暫存檔已自動刪除。"
-        if all_ok
-        else "⚠️ 有貼圖未符合規格，請睇上面詳情。暫存檔已刪除。"
-    )
-    await progress.edit_text(
-        "🧪 <b>轉檔測試結果</b>\n\n" + "\n\n".join(lines) + "\n\n" + footer,
-        parse_mode=ParseMode.HTML,
-    )
+        context.user_data["busy"] = False
 
 
 # ---------------------------------------------------------------------------
@@ -222,8 +284,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "而家請你：\n"
         "1️⃣ 直接轉發任何一張 Sticker 畀我，或者\n"
         "2️⃣ 貼上貼圖連結，例如 https://t.me/addstickers/xxx\n\n"
-        "我會話你知套件名稱、貼圖數量同格式，\n"
-        "並試轉頭 3 張做 Custom Emoji 格式（測試中）。\n"
+        "我會自動轉換成套貼圖，並幫你建立一個新嘅\n"
+        "Custom Emoji 套件，完成後傳連結畀你。\n"
         "輸入 /help 睇更多說明。"
     )
 
@@ -231,9 +293,10 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
         "📖 使用說明\n\n"
-        "• 轉發 / 傳送一張 Sticker → 讀取佢所屬嘅套件\n"
-        "• 貼上 https://t.me/addstickers/xxx → 讀取該套件\n"
-        "• 讀取後會自動試轉頭 3 張，回報大小同尺寸\n\n"
+        "• 轉發 / 傳送一張 Sticker → 轉換佢所屬嘅成套貼圖\n"
+        "• 貼上 https://t.me/addstickers/xxx → 轉換該套件\n"
+        "• 完成後會收到 https://t.me/addemoji/... 連結\n"
+        "• 失敗嘅個別貼圖會自動跳過，最後報告數量\n\n"
         "支援格式：\n"
         "🎬 影片 .webm｜✨ 向量 .tgs｜🖼 靜態 .webp"
     )
@@ -243,11 +306,13 @@ async def on_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     sticker = update.effective_message.sticker
     if not sticker.set_name:
         # 獨立貼圖（唔屬於任何套件）
-        await update.effective_message.reply_text(
-            "ℹ️ 呢張 Sticker 唔屬於任何貼圖套件。\n"
-            f"格式：{FORMAT_LABELS[sticker_format(sticker)]}"
+        status = await update.effective_message.reply_text(
+            "ℹ️ 呢張 Sticker 唔屬於任何貼圖套件，會單獨轉做 1 張 Emoji。"
         )
-        await run_test_conversion(update, context, [sticker])
+        await convert_and_upload(
+            update, context, status,
+            stickers=[sticker], source_name="sticker", source_title="Custom",
+        )
         return
     await reply_with_set_info(update, context, sticker.set_name)
 
@@ -279,7 +344,8 @@ def main() -> None:
     # 清走上次殘留嘅暫存檔
     converter.cleanup_all_temp()
 
-    app = Application.builder().token(BOT_TOKEN).build()
+    # concurrent_updates：一個用戶轉緊大套件時，其他用戶都唔會被卡住
+    app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
 
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("help", help_cmd))

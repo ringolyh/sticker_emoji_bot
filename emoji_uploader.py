@@ -1,0 +1,173 @@
+"""
+emoji_uploader.py — 第 3 階段：將轉好嘅檔案上架做 Telegram Custom Emoji 套件。
+
+流程：
+  1. generate_set_name() 產生唔會撞名嘅套件短名稱（..._<隨機碼>_by_<bot_username>）
+  2. EmojiUploader.add() 第一次會用 create_new_sticker_set 建立套件，
+     之後每張用 add_sticker_to_set 加入
+  3. 每次 API 呼叫之間有延遲，遇到 RetryAfter（429）會等足 Telegram 要求嘅秒數再試
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import secrets
+import string
+from datetime import timedelta
+
+from telegram import Bot, InputSticker
+from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
+
+from converter import ConversionResult
+
+logger = logging.getLogger("sticker_bot.uploader")
+
+# ---------------------------------------------------------------------------
+# 常數
+# ---------------------------------------------------------------------------
+MAX_NAME_LEN = 64
+MAX_TITLE_LEN = 64
+MAX_EMOJI_PER_SET = 200          # Custom Emoji 套件上限
+DEFAULT_EMOJI = "⭐"
+API_DELAY = 0.6                  # 每次上傳之間嘅基本延遲（秒）
+MAX_RETRIES = 5
+UPLOAD_TIMEOUTS = {"read_timeout": 60, "write_timeout": 60, "connect_timeout": 20}
+
+
+class UploadError(Exception):
+    """上傳 / 建立套件失敗。"""
+
+
+# ---------------------------------------------------------------------------
+# 名稱 / 標題
+# ---------------------------------------------------------------------------
+def _random_code(length: int = 6) -> str:
+    alphabet = string.ascii_lowercase + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+def generate_set_name(source_name: str, bot_username: str) -> str:
+    """
+    產生套件短名稱，符合 Telegram 規則：
+    只可用英文字母 / 數字 / 底線、必須以字母開頭、唔可以連續底線、
+    以 _by_<bot_username> 結尾、總長 ≤ 64。
+    """
+    suffix = f"_{_random_code()}_by_{bot_username}"
+    base = re.sub(r"[^A-Za-z0-9_]", "", source_name or "")
+    base = re.sub(r"_+", "_", base).strip("_")
+    if not base or not base[0].isalpha():
+        base = f"e{base}"
+    base = base[: max(1, MAX_NAME_LEN - len(suffix))].rstrip("_")
+    return f"{base}{suffix}"
+
+
+def build_title(source_title: str) -> str:
+    """套件標題沿用原名，加上「Emoji」標示（總長 ≤ 64）。"""
+    tag = " Emoji"
+    title = (source_title or "Custom").strip()
+    if len(title) + len(tag) > MAX_TITLE_LEN:
+        title = title[: MAX_TITLE_LEN - len(tag) - 1].rstrip() + "…"
+    return f"{title}{tag}"
+
+
+def emoji_link(set_name: str) -> str:
+    return f"https://t.me/addemoji/{set_name}"
+
+
+# ---------------------------------------------------------------------------
+# Rate limit 處理
+# ---------------------------------------------------------------------------
+def _retry_seconds(err: RetryAfter) -> float:
+    value = err.retry_after
+    if isinstance(value, timedelta):
+        return value.total_seconds()
+    return float(value)
+
+
+async def call_with_retry(func, *args, **kwargs):
+    """
+    執行 Bot API 呼叫：
+    - RetryAfter（429 Too Many Requests）→ 等 Telegram 指定秒數再試
+    - TimedOut / NetworkError → 指數退避再試
+    其他錯誤（例如 BadRequest）直接拋出。
+    """
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            return await func(*args, **kwargs)
+        except RetryAfter as e:
+            wait = _retry_seconds(e) + 1
+            logger.warning("觸發頻率限制，等 %.0f 秒（第 %d 次）", wait, attempt)
+            await asyncio.sleep(wait)
+        except (TimedOut, NetworkError) as e:
+            if isinstance(e, BadRequest) or attempt == MAX_RETRIES:
+                raise
+            wait = 2 ** attempt
+            logger.warning("網絡錯誤 %s，%d 秒後重試（第 %d 次）", e, wait, attempt)
+            await asyncio.sleep(wait)
+    raise UploadError("多次重試後仍然失敗（頻率限制）")
+
+
+# ---------------------------------------------------------------------------
+# 上傳器
+# ---------------------------------------------------------------------------
+class EmojiUploader:
+    """負責一個 Custom Emoji 套件：第一張建立套件，之後逐張加入。"""
+
+    def __init__(self, bot: Bot, user_id: int, set_name: str, title: str):
+        self.bot = bot
+        self.user_id = user_id
+        self.set_name = set_name
+        self.title = title
+        self.created = False
+        self.count = 0
+
+    @property
+    def link(self) -> str:
+        return emoji_link(self.set_name)
+
+    @staticmethod
+    def _input_sticker(result: ConversionResult, emoji: str | None) -> InputSticker:
+        return InputSticker(
+            sticker=result.path.read_bytes(),
+            emoji_list=[emoji or DEFAULT_EMOJI],
+            format=result.fmt,           # static / animated / video
+        )
+
+    async def add(self, result: ConversionResult, emoji: str | None) -> None:
+        """上傳一張；第一張會建立套件。失敗會拋出 BadRequest / UploadError。"""
+        if self.count >= MAX_EMOJI_PER_SET:
+            raise UploadError(f"已達套件上限 {MAX_EMOJI_PER_SET} 張")
+
+        sticker = self._input_sticker(result, emoji)
+        if not self.created:
+            try:
+                await call_with_retry(
+                    self.bot.create_new_sticker_set,
+                    user_id=self.user_id,
+                    name=self.set_name,
+                    title=self.title,
+                    stickers=[sticker],
+                    sticker_type="custom_emoji",
+                    **UPLOAD_TIMEOUTS,
+                )
+            except BadRequest as e:
+                # 網絡逾時重試時，第一次其實可能已經建立成功
+                if "occupied" not in str(e).lower():
+                    raise
+                existing = await call_with_retry(self.bot.get_sticker_set, self.set_name)
+                if not existing.stickers:
+                    raise
+            self.created = True
+            logger.info("已建立套件 %s", self.set_name)
+        else:
+            await call_with_retry(
+                self.bot.add_sticker_to_set,
+                user_id=self.user_id,
+                name=self.set_name,
+                sticker=sticker,
+                **UPLOAD_TIMEOUTS,
+            )
+        self.count += 1
+        await asyncio.sleep(API_DELAY)
