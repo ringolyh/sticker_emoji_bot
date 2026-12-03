@@ -13,8 +13,10 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from dotenv import load_dotenv
 from telegram import Message, Sticker, StickerSet, Update
@@ -333,6 +335,39 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Render Web Service 健康檢查伺服器
+# ---------------------------------------------------------------------------
+class _HealthHandler(BaseHTTPRequestHandler):
+    """回應 Render Web Service 健康檢查請求。"""
+
+    def do_GET(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def do_HEAD(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+
+    def log_message(self, format: str, *args) -> None:
+        return  # 避免健康檢查請求洗版
+
+
+def start_health_server() -> ThreadingHTTPServer:
+    """喺背景執行緒啟動輕量 HTTP 伺服器，監聽 PORT（預設 10000）。"""
+    port = int(os.getenv("PORT", "10000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    logger.info("🌐 HTTP 健康檢查伺服器已監聽 0.0.0.0:%d", port)
+    return server
+
+
+# ---------------------------------------------------------------------------
 # 入口
 # ---------------------------------------------------------------------------
 def main() -> None:
@@ -343,6 +378,9 @@ def main() -> None:
 
     # 清走上次殘留嘅暫存檔
     converter.cleanup_all_temp()
+
+    # Render Web Service 需要監聽 PORT
+    start_health_server()
 
     # concurrent_updates：一個用戶轉緊大套件時，其他用戶都唔會被卡住
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
