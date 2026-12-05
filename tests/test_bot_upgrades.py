@@ -1194,5 +1194,169 @@ class TestLazyImportsAndIntegration(unittest.TestCase):
             self.assertFalse(info["has_audio"])
 
 
+class TestTelegramWebmDurationSafety(unittest.TestCase):
+    def test_plan_tg_duration_and_validate_strict_cap(self) -> None:
+        import converter
+
+        self.assertEqual(converter.plan_tg_duration(2.0)[0], "keep")
+        self.assertEqual(converter.plan_tg_duration(2.9)[0], "keep")
+
+        for dur in (2.95, 4.2, 6.0):
+            mode, target, speed = converter.plan_tg_duration(dur)
+            self.assertEqual(mode, "speedup")
+            self.assertAlmostEqual(target, 2.85, places=2)
+            self.assertAlmostEqual(speed, dur / 2.85, places=4)
+
+        for dur in (6.1, 9.0):
+            mode, target, speed = converter.plan_tg_duration(dur)
+            self.assertEqual(mode, "trim")
+            self.assertAlmostEqual(target, 2.9, places=2)
+            self.assertEqual(speed, 1.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            dummy = Path(td) / "dummy.webm"
+            dummy.write_bytes(b"0" * 100)
+            bad = converter.ConversionResult(
+                fmt="video", path=dummy, size_bytes=100, width=100, height=100, duration=3.01
+            )
+            good = converter.ConversionResult(
+                fmt="video", path=dummy, size_bytes=100, width=100, height=100, duration=2.92
+            )
+            self.assertTrue(converter.validate(bad))
+            self.assertEqual(converter.validate(good), [])
+
+    def _extract_last_frame_rgb(self, webm_path: Path, tmp_dir: Path) -> tuple[int, int, int]:
+        frame_dir = tmp_dir / f"frames_{webm_path.stem}"
+        frame_dir.mkdir(exist_ok=True)
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-c:v", "libvpx-vp9", "-i", str(webm_path),
+                str(frame_dir / "f_%04d.png"),
+            ],
+            check=True,
+        )
+        frames = sorted(frame_dir.glob("f_*.png"))
+        self.assertTrue(frames)
+        with Image.open(frames[-1]) as im:
+            rgb = im.convert("RGB")
+            px = rgb.getpixel((rgb.width // 2, rgb.height // 2))
+            rgb.close()
+            return px
+
+    def test_video_gif_and_webp_duration_safety(self) -> None:
+        import converter
+        import main
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            # 1) 3.5s MP4 -> speedup (~2.85s) <= 2.95s for both Emoji & Sticker
+            mp4_35 = td_path / "src_3_5s.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=3.5:size=240x240:rate=25",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(mp4_35),
+                ],
+                check=True,
+            )
+            em_35 = converter.convert_webm(mp4_35, td_path / "em_35.webm")
+            st_35 = converter.convert_video_to_tg_sticker(mp4_35, td_path / "st_35.webm")
+            self.assertTrue(em_35.ok, em_35.issues)
+            self.assertTrue(st_35.ok, st_35.issues)
+            self.assertGreaterEqual(em_35.duration or 0.0, 2.5)
+            self.assertLessEqual(em_35.duration or 99.0, 2.95)
+            self.assertLessEqual(st_35.duration or 99.0, 2.95)
+            self.assertIn("加速", " ".join(em_35.notes))
+
+            # 2) 4.2s GIF (first 41 frames red, final frame bright green) -> speedup preserves green tail
+            gif_42 = td_path / "src_4_2s.gif"
+            gif_frames = [
+                Image.new("RGBA", (120, 120), (240, 20, 20, 255))
+                for _ in range(41)
+            ] + [Image.new("RGBA", (120, 120), (20, 240, 20, 255))]
+            gif_frames[0].save(
+                gif_42,
+                format="GIF",
+                save_all=True,
+                append_images=gif_frames[1:],
+                duration=100,
+                loop=0,
+            )
+            for f in gif_frames:
+                f.close()
+
+            em_gif = converter.convert_webm(gif_42, td_path / "em_gif.webm")
+            self.assertTrue(em_gif.ok, em_gif.issues)
+            self.assertGreaterEqual(em_gif.duration or 0.0, 2.5)
+            self.assertLessEqual(em_gif.duration or 99.0, 2.95)
+            r_g, g_g, b_g = self._extract_last_frame_rgb(em_gif.path, td_path)
+            self.assertGreater(g_g, 160, f"Expected green tail preserved, got {(r_g, g_g, b_g)}")
+            self.assertGreater(g_g, r_g + 60)
+
+            # 3) 4.0s Animated WebP (first 39 varied blue frames, final frame bright yellow) -> speedup preserves yellow tail
+            webp_40 = td_path / "src_4_0s.webp"
+            webp_frames = [
+                Image.new("RGBA", (120, 120), (20, 20, 180 + (i % 60), 255))
+                for i in range(39)
+            ] + [Image.new("RGBA", (120, 120), (240, 240, 20, 255))]
+            webp_frames[0].save(
+                webp_40,
+                format="WEBP",
+                save_all=True,
+                append_images=webp_frames[1:],
+                duration=100,
+                loop=0,
+            )
+            for f in webp_frames:
+                f.close()
+
+            em_webp = converter.convert_webm(webp_40, td_path / "em_webp.webm")
+            self.assertTrue(em_webp.ok, em_webp.issues)
+            self.assertGreaterEqual(em_webp.duration or 0.0, 2.5)
+            self.assertLessEqual(em_webp.duration or 99.0, 2.95)
+            r_w, g_w, b_w = self._extract_last_frame_rgb(em_webp.path, td_path)
+            self.assertGreater(r_w, 160, f"Expected yellow tail preserved, got {(r_w, g_w, b_w)}")
+            self.assertGreater(g_w, 160, f"Expected yellow tail preserved, got {(r_w, g_w, b_w)}")
+            self.assertLess(b_w, 90, f"Expected yellow tail preserved, got {(r_w, g_w, b_w)}")
+
+            norm_webp = main._animated_webp_to_webm(webp_40, td_path / "norm_webp.webm")
+            norm_info = converter.probe_video(norm_webp)
+            self.assertLessEqual(norm_info["duration"], 2.95)
+
+            # 4) 7.5s MP4 25fps -> trimmed directly with -t 2.9 (<= 2.95s)
+            mp4_75 = td_path / "src_7_5s.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=7.5:size=240x240:rate=25",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(mp4_75),
+                ],
+                check=True,
+            )
+            em_75 = converter.convert_webm(mp4_75, td_path / "em_75.webm")
+            st_75 = converter.convert_video_to_tg_sticker(mp4_75, td_path / "st_75.webm")
+            self.assertTrue(em_75.ok, em_75.issues)
+            self.assertTrue(st_75.ok, st_75.issues)
+            self.assertLessEqual(em_75.duration or 99.0, 2.95)
+            self.assertLessEqual(st_75.duration or 99.0, 2.95)
+            self.assertIn("截短", " ".join(em_75.notes))
+
+            # 5) 7.5s low-FPS (5fps) MP4 -> integer fps >= 10 prevents 3.00s rounding!
+            mp4_lowfps = td_path / "src_lowfps.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=7.5:size=160x160:rate=5",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(mp4_lowfps),
+                ],
+                check=True,
+            )
+            em_low = converter.convert_webm(mp4_lowfps, td_path / "em_low.webm")
+            self.assertTrue(em_low.ok, em_low.issues)
+            self.assertLessEqual(em_low.duration or 99.0, 2.95)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

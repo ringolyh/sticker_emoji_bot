@@ -917,84 +917,14 @@ def _is_animated_pillow(path: Path) -> bool:
 
 
 def _animated_webp_to_webm(
-    src: Path, dst: Path, canvas_size: int = 512, max_duration: float = 3.0
+    src: Path,
+    dst: Path,
+    canvas_size: int = 512,
+    max_duration: float = converter.SAFE_MAX_DURATION,
 ) -> Path:
-    """用 Pillow 逐幀解碼動態 WebP 並經 pipe 轉成透明 VP9 .webm（因 FFmpeg 6.1 唔支援解碼動態 WebP）。"""
-    from PIL import Image
-
-    with Image.open(src) as im:
-        n_frames = max(1, int(getattr(im, "n_frames", 1)))
-        total_ms = 0
-        for idx in range(n_frames):
-            im.seek(idx)
-            dur = int(im.info.get("duration", 80) or 80)
-            total_ms += max(20, dur)
-
-        total_sec = max(0.2, total_ms / 1000.0)
-        clip_sec = min(total_sec, max_duration)
-        est_fps = min(30.0, max(5.0, (n_frames * (clip_sec / total_sec)) / clip_sec))
-        out_frames = max(1, int(round(clip_sec * est_fps)))
-
-        cmd = [
-            "ffmpeg", "-y", "-v", "error",
-            "-f", "rawvideo",
-            "-pix_fmt", "rgba",
-            "-s", f"{canvas_size}x{canvas_size}",
-            "-r", f"{est_fps:.3f}",
-            "-i", "pipe:0",
-            "-an",
-            "-c:v", "libvpx-vp9",
-            "-pix_fmt", "yuva420p",
-            "-crf", "24", "-b:v", "600k",
-            "-auto-alt-ref", "0",
-            str(dst),
-        ]
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        stderr_bytes = b""
-        try:
-            assert proc.stdin is not None
-            for i in range(out_frames):
-                t_ratio = (
-                    (i / max(1, out_frames - 1)) * (clip_sec / total_sec)
-                    if out_frames > 1
-                    else 0.0
-                )
-                f_idx = min(n_frames - 1, int(round(t_ratio * (n_frames - 1))))
-                im.seek(f_idx)
-                frame = im.convert("RGBA")
-                frame.thumbnail((canvas_size, canvas_size), Image.Resampling.LANCZOS)
-                canvas = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
-                canvas.paste(
-                    frame,
-                    ((canvas_size - frame.width) // 2, (canvas_size - frame.height) // 2),
-                    frame,
-                )
-                frame.close()
-                raw = canvas.tobytes()
-                canvas.close()
-                del frame, canvas
-                proc.stdin.write(raw)
-                del raw
-            proc.stdin.flush()
-            proc.stdin.close()
-            proc.stdin = None
-            _, stderr_bytes = proc.communicate(timeout=60)
-        except Exception:
-            proc.kill()
-            proc.wait()
-            raise
-
-        if proc.returncode != 0:
-            raise converter.ConversionError(
-                f"動態 WebP 解碼失敗：{stderr_bytes.decode('utf-8', errors='replace')[-400:]}"
-            )
-    gc.collect()
-    return dst
+    """用 Pillow 逐幀解碼動態 WebP 並經 pipe 轉成透明 VP9 .webm（統一由 converter 執行時長安全控制）。"""
+    del max_duration
+    return converter.convert_animated_webp_to_webm(src, dst, canvas_size=canvas_size)
 
 
 # ---------------------------------------------------------------------------
@@ -1561,7 +1491,9 @@ async def run_threads_conversion(
                         if media_type == "video" and raw_path.suffix == ".gif":
                             if await asyncio.to_thread(_is_single_frame_gif, raw_path):
                                 effective_type = "image"
-                        elif media_type == "image" and raw_path.suffix in (".webp", ".gif", ".img"):
+                        elif (
+                            media_type == "image" and raw_path.suffix in (".webp", ".gif", ".img")
+                        ) or (media_type == "video" and raw_path.suffix == ".webp"):
                             if await asyncio.to_thread(_is_animated_pillow, raw_path):
                                 effective_type = "video"
                                 if raw_path.suffix != ".gif":
@@ -1570,6 +1502,8 @@ async def run_threads_conversion(
                                         _animated_webp_to_webm, raw_path, norm_webm
                                     )
                                     video_src_path = norm_webm
+                            elif media_type == "video":
+                                effective_type = "image"
 
                         if effective_type == "image":
                             canvas_size = (

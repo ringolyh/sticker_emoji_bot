@@ -233,6 +233,7 @@ def _encode_vp9_loop(
         subject = _prepare_base_rgba(src, canvas_size)
         for attempt_no, (crf, bitrate) in enumerate(attempts, start=1):
             out_args = [
+                "-t", f"{converter.SAFE_MAX_DURATION:.1f}",
                 "-an",
                 "-c:v", "libvpx-vp9",
                 "-pix_fmt", "yuva420p",
@@ -256,6 +257,13 @@ def _encode_vp9_loop(
             if last_size <= max_bytes:
                 info = converter.probe_video(dst)
                 notes = [f"自動動畫 {mode} / VP9 crf={crf} {bitrate} {ANIM_FPS}fps"]
+                issues: list[str] = []
+                if info["has_audio"]:
+                    issues.append("仍然有音軌")
+                if info["duration"] > converter.VALIDATED_MAX_DURATION:
+                    issues.append(
+                        f"長度 {info['duration']:.3f}s 超過安全上限 {converter.VALIDATED_MAX_DURATION:.2f}s"
+                    )
                 res = converter.ConversionResult(
                     fmt="video",
                     path=dst,
@@ -264,7 +272,7 @@ def _encode_vp9_loop(
                     height=info["height"],
                     duration=info["duration"],
                     notes=notes,
-                    issues=["仍然有音軌"] if info["has_audio"] else [],
+                    issues=issues,
                 )
                 return res
 
