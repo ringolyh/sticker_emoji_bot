@@ -12,6 +12,7 @@ converter.py — 第 2 階段：下載並轉換 Sticker 做 Telegram Custom Emoj
 from __future__ import annotations
 
 import asyncio
+import gc
 import gzip
 import json
 import logging
@@ -30,7 +31,10 @@ logger = logging.getLogger("sticker_bot.converter")
 # 規格常數
 # ---------------------------------------------------------------------------
 EMOJI_SIZE = 100                 # Custom Emoji 必須係 100x100
-MAX_FILE_BYTES = 64 * 1024       # 64KB
+STICKER_SIZE = 512               # 一般 TG Sticker 必須有一邊為 512px（用 512x512 透明置中）
+MAX_FILE_BYTES = 64 * 1024       # Custom Emoji 64KB 上限
+STICKER_STATIC_MAX_BYTES = 512 * 1024   # 一般 TG 靜態貼圖 512KB 上限
+STICKER_VIDEO_MAX_BYTES = 256 * 1024    # 一般 TG 影片貼圖 256KB 上限
 MAX_DURATION = 3.0               # 秒
 MAX_VIDEO_FPS = 30
 TGS_CANVAS = 512                 # TGS（Lottie）官方 canvas 尺寸，向量會由 Telegram 自動縮放
@@ -46,6 +50,16 @@ VIDEO_ATTEMPTS: list[tuple[int, str, int]] = [
     (52, "45k", 24),
     (56, "30k", 20),
     (63, "20k", 15),
+]
+
+# 一般 TG 影片貼圖（512×512 ≤ 256KB）重試設定：(crf, 目標 bitrate, fps 上限)
+STICKER_VIDEO_ATTEMPTS: list[tuple[int, str, int]] = [
+    (30, "550k", 30),
+    (36, "400k", 30),
+    (42, "300k", 24),
+    (48, "220k", 20),
+    (54, "150k", 15),
+    (60, "100k", 12),
 ]
 
 FORMAT_EXT = {"video": ".webm", "animated": ".tgs", "static": ".webp"}
@@ -327,29 +341,163 @@ def convert_tgs(src: Path, dst: Path) -> ConversionResult:
 # ---------------------------------------------------------------------------
 def convert_webp(src: Path, dst: Path) -> ConversionResult:
     """縮放至 100x100：保持比例，透明背景置中補齊。"""
+    img: Image.Image | None = None
+    canvas: Image.Image | None = None
     try:
-        with Image.open(src) as im:
-            im.seek(0)
-            img = im.convert("RGBA")
-    except OSError as e:
-        raise ConversionError(f"圖片讀取失敗：{e}") from e
+        try:
+            with Image.open(src) as im:
+                im.seek(0)
+                img = im.convert("RGBA")
+        except OSError as e:
+            raise ConversionError(f"圖片讀取失敗：{e}") from e
 
-    img.thumbnail((EMOJI_SIZE, EMOJI_SIZE), Image.Resampling.LANCZOS)
-    canvas = Image.new("RGBA", (EMOJI_SIZE, EMOJI_SIZE), (0, 0, 0, 0))
-    offset = ((EMOJI_SIZE - img.width) // 2, (EMOJI_SIZE - img.height) // 2)
-    canvas.paste(img, offset, img)
+        img.thumbnail((EMOJI_SIZE, EMOJI_SIZE), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (EMOJI_SIZE, EMOJI_SIZE), (0, 0, 0, 0))
+        offset = ((EMOJI_SIZE - img.width) // 2, (EMOJI_SIZE - img.height) // 2)
+        canvas.paste(img, offset, img)
+        img.close()
+        img = None
 
-    canvas.save(dst, "WEBP", lossless=True, method=6)
-    notes = ["WEBP 無損 + 透明背景"]
-    # 靜態 emoji 冇硬性 64KB 限制，但盡量保持細檔；過大就改用有損壓縮
-    if dst.stat().st_size > MAX_FILE_BYTES:
-        canvas.save(dst, "WEBP", quality=90, method=6)
-        notes = ["WEBP 有損 q90 + 透明背景"]
+        canvas.save(dst, "WEBP", lossless=True, method=6)
+        notes = ["WEBP 無損 + 透明背景"]
+        # 靜態 emoji 冇硬性 64KB 限制，但盡量保持細檔；過大就改用有損壓縮
+        if dst.stat().st_size > MAX_FILE_BYTES:
+            canvas.save(dst, "WEBP", quality=90, method=6)
+            notes = ["WEBP 有損 q90 + 透明背景"]
 
-    with Image.open(dst) as out:
-        width, height = out.size
+        width, height = canvas.size
+        return ConversionResult(
+            fmt="static", path=dst, size_bytes=dst.stat().st_size,
+            width=width, height=height, notes=notes,
+        )
+    finally:
+        if img is not None:
+            img.close()
+        if canvas is not None:
+            canvas.close()
+        del img, canvas
+        gc.collect()
 
-    return ConversionResult(
-        fmt="static", path=dst, size_bytes=dst.stat().st_size,
-        width=width, height=height, notes=notes,
-    )
+
+# ---------------------------------------------------------------------------
+# 🎨 一般 TG Sticker（512×512 靜態 .webp / 512px 影片 .webm ≤ 256KB）
+# ---------------------------------------------------------------------------
+def convert_image_to_tg_sticker(src: Path, dst: Path) -> ConversionResult:
+    """
+    將圖片轉成一般 Telegram Sticker：512×512 透明置中 .webp，≤ 512KB。
+    """
+    img: Image.Image | None = None
+    canvas: Image.Image | None = None
+    try:
+        try:
+            with Image.open(src) as im:
+                im.seek(0)
+                img = im.convert("RGBA")
+        except OSError as e:
+            raise ConversionError(f"圖片讀取失敗：{e}") from e
+
+        img.thumbnail((STICKER_SIZE, STICKER_SIZE), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (STICKER_SIZE, STICKER_SIZE), (0, 0, 0, 0))
+        offset = ((STICKER_SIZE - img.width) // 2, (STICKER_SIZE - img.height) // 2)
+        canvas.paste(img, offset, img)
+        img.close()
+        img = None
+
+        canvas.save(dst, "WEBP", lossless=True, method=6)
+        notes = ["TG Sticker 512×512 WEBP 無損"]
+        if dst.stat().st_size > STICKER_STATIC_MAX_BYTES:
+            for q in (90, 80, 70, 60, 50):
+                canvas.save(dst, "WEBP", quality=q, method=6)
+                if dst.stat().st_size <= STICKER_STATIC_MAX_BYTES:
+                    notes = [f"TG Sticker 512×512 WEBP q{q}"]
+                    break
+
+        size_bytes = dst.stat().st_size
+        issues = (
+            [f"靜態貼圖 {size_bytes / 1024:.1f}KB 超過 512KB"]
+            if size_bytes > STICKER_STATIC_MAX_BYTES
+            else []
+        )
+        return ConversionResult(
+            fmt="static",
+            path=dst,
+            size_bytes=size_bytes,
+            width=STICKER_SIZE,
+            height=STICKER_SIZE,
+            notes=notes,
+            issues=issues,
+        )
+    finally:
+        if img is not None:
+            img.close()
+        if canvas is not None:
+            canvas.close()
+        del img, canvas
+        gc.collect()
+
+
+def convert_video_to_tg_sticker(src: Path, dst: Path) -> ConversionResult:
+    """
+    將影片轉成一般 Telegram 影片貼圖：
+    512×512（一邊 512px、透明置中）、VP9 .webm、無音軌、≤3 秒、≤30fps、≤256KB。
+    """
+    info = probe_video(src)
+    input_decoder: list[str] = []
+    if info["codec"] == "vp9":
+        input_decoder = ["-c:v", "libvpx-vp9"]
+    elif info["codec"] == "vp8":
+        input_decoder = ["-c:v", "libvpx"]
+
+    src_fps = info["fps"] or MAX_VIDEO_FPS
+    last_size = 0
+
+    try:
+        for attempt, (crf, bitrate, fps_cap) in enumerate(STICKER_VIDEO_ATTEMPTS, start=1):
+            target_fps = min(src_fps, fps_cap)
+            vf = (
+                f"fps={target_fps:.3f},"
+                "format=yuva420p,"
+                f"scale={STICKER_SIZE}:{STICKER_SIZE}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                f"pad={STICKER_SIZE}:{STICKER_SIZE}:(ow-iw)/2:(oh-ih)/2:color=black@0"
+            )
+            cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                *input_decoder, "-i", str(src),
+                "-t", f"{MAX_DURATION}",
+                "-an",
+                "-vf", vf,
+                "-c:v", "libvpx-vp9",
+                "-pix_fmt", "yuva420p",
+                "-crf", str(crf), "-b:v", bitrate,
+                "-maxrate", bitrate, "-bufsize", bitrate,
+                "-auto-alt-ref", "0",
+                "-deadline", "good", "-cpu-used", "2", "-row-mt", "1",
+                "-metadata", "title=", "-map_metadata", "-1",
+                str(dst),
+            ]
+            _run(cmd)
+            last_size = dst.stat().st_size
+            logger.info(
+                "TG 影片貼圖第 %d 次：crf=%d bitrate=%s fps=%.0f → %.1fKB",
+                attempt, crf, bitrate, target_fps, last_size / 1024,
+            )
+            if last_size <= STICKER_VIDEO_MAX_BYTES:
+                out = probe_video(dst)
+                notes = [f"TG Sticker VP9 crf={crf} / {bitrate} / {target_fps:.0f}fps"]
+                return ConversionResult(
+                    fmt="video",
+                    path=dst,
+                    size_bytes=last_size,
+                    width=out["width"],
+                    height=out["height"],
+                    duration=out["duration"],
+                    notes=notes,
+                    issues=["仍然有音軌"] if out["has_audio"] else [],
+                )
+
+        raise ConversionError(
+            f"試咗 {len(STICKER_VIDEO_ATTEMPTS)} 種設定仍然壓唔細過 256KB（最後 {last_size / 1024:.1f}KB）"
+        )
+    finally:
+        gc.collect()
+

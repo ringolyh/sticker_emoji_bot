@@ -30,6 +30,7 @@ logger = logging.getLogger("sticker_bot.uploader")
 MAX_NAME_LEN = 64
 MAX_TITLE_LEN = 64
 MAX_EMOJI_PER_SET = 200          # Custom Emoji 套件上限
+MAX_STICKERS_PER_SET = 120       # 一般 Sticker 套件上限
 DEFAULT_EMOJI = "⭐"
 API_DELAY = 0.6                  # 每次上傳之間嘅基本延遲（秒）
 MAX_RETRIES = 5
@@ -63,9 +64,8 @@ def generate_set_name(source_name: str, bot_username: str) -> str:
     return f"{base}{suffix}"
 
 
-def build_title(source_title: str) -> str:
-    """套件標題沿用原名，加上「Emoji」標示（總長 ≤ 64）。"""
-    tag = " Emoji"
+def build_title(source_title: str, tag: str = " Emoji") -> str:
+    """套件標題沿用原名，加上標示（預設「 Emoji」，總長 ≤ 64）。"""
     title = (source_title or "Custom").strip()
     if len(title) + len(tag) > MAX_TITLE_LEN:
         title = title[: MAX_TITLE_LEN - len(tag) - 1].rstrip() + "…"
@@ -74,6 +74,10 @@ def build_title(source_title: str) -> str:
 
 def emoji_link(set_name: str) -> str:
     return f"https://t.me/addemoji/{set_name}"
+
+
+def sticker_link(set_name: str) -> str:
+    return f"https://t.me/addstickers/{set_name}"
 
 
 # ---------------------------------------------------------------------------
@@ -113,19 +117,32 @@ async def call_with_retry(func, *args, **kwargs):
 # 上傳器
 # ---------------------------------------------------------------------------
 class EmojiUploader:
-    """負責一個 Custom Emoji 套件：第一張建立套件，之後逐張加入。"""
+    """負責一個 Telegram 套件（Custom Emoji 或一般 Sticker）：第一張建立套件，之後逐張加入。"""
 
-    def __init__(self, bot: Bot, user_id: int, set_name: str, title: str):
+    def __init__(
+        self,
+        bot: Bot,
+        user_id: int,
+        set_name: str,
+        title: str,
+        sticker_type: str = "custom_emoji",
+    ):
         self.bot = bot
         self.user_id = user_id
         self.set_name = set_name
         self.title = title
+        self.sticker_type = sticker_type
+        self.max_items = (
+            MAX_EMOJI_PER_SET if sticker_type == "custom_emoji" else MAX_STICKERS_PER_SET
+        )
         self.created = False
         self.count = 0
 
     @property
     def link(self) -> str:
-        return emoji_link(self.set_name)
+        if self.sticker_type == "custom_emoji":
+            return emoji_link(self.set_name)
+        return sticker_link(self.set_name)
 
     @staticmethod
     def _input_sticker(result: ConversionResult, emoji: str | None) -> InputSticker:
@@ -137,8 +154,8 @@ class EmojiUploader:
 
     async def add(self, result: ConversionResult, emoji: str | None) -> None:
         """上傳一張；第一張會建立套件。失敗會拋出 BadRequest / UploadError。"""
-        if self.count >= MAX_EMOJI_PER_SET:
-            raise UploadError(f"已達套件上限 {MAX_EMOJI_PER_SET} 張")
+        if self.count >= self.max_items:
+            raise UploadError(f"已達套件上限 {self.max_items} 張")
 
         sticker = self._input_sticker(result, emoji)
         if not self.created:
@@ -149,7 +166,7 @@ class EmojiUploader:
                     name=self.set_name,
                     title=self.title,
                     stickers=[sticker],
-                    sticker_type="custom_emoji",
+                    sticker_type=self.sticker_type,
                     **UPLOAD_TIMEOUTS,
                 )
             except BadRequest as e:
@@ -160,7 +177,7 @@ class EmojiUploader:
                 if not existing.stickers:
                     raise
             self.created = True
-            logger.info("已建立套件 %s", self.set_name)
+            logger.info("已建立套件 %s（類型：%s）", self.set_name, self.sticker_type)
         else:
             await call_with_retry(
                 self.bot.add_sticker_to_set,
