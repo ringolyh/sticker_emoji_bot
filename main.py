@@ -966,20 +966,42 @@ def _animated_webp_to_webm(
 # ---------------------------------------------------------------------------
 # 編號預覽圖（Contact Sheet）串流生成同傳送
 # ---------------------------------------------------------------------------
+async def _safe_edit_status(status: Message, text: str, **kwargs) -> None:
+    """安全更新進度／錯誤訊息，若原訊息未能編輯則自動改用 reply_text 補發。"""
+    try:
+        await status.edit_text(text, **kwargs)
+    except BadRequest as e:
+        if "not modified" in str(e).lower():
+            return
+        try:
+            await status.reply_text(text, **kwargs)
+        except Exception:
+            pass
+    except Exception:
+        try:
+            await status.reply_text(text, **kwargs)
+        except Exception:
+            pass
+
+
 async def _send_contact_sheet_page(bot, chat_id: int, page) -> None:
     caption = (
         f"🔢 編號預覽圖 第 {page.page_num}/{page.total_pages} 頁"
         f"（編號 {page.start_index}-{page.end_index}）"
     )
-    try:
+
+    async def _do_send():
         with page.path.open("rb") as fh:
-            await bot.send_photo(
+            return await bot.send_photo(
                 chat_id=chat_id,
                 photo=fh,
                 caption=caption,
                 read_timeout=60,
                 write_timeout=60,
             )
+
+    try:
+        await emoji_uploader.call_with_retry(_do_send)
     finally:
         page.path.unlink(missing_ok=True)
         gc.collect()
@@ -991,7 +1013,7 @@ async def send_tg_pack_contact_sheets(
     status: Message,
     sess: UserSession,
 ) -> None:
-    """逐張下載 TG Sticker 縮圖並串流生成多頁編號預覽圖，之後等用戶回覆編號。"""
+    """有限並發下載 TG Sticker 縮圖並串流生成多頁編號預覽圖，單張失敗改用 ? 佔位格。"""
     from modules import selector  # 懶載入
 
     if context.user_data.get("busy"):
@@ -1003,7 +1025,11 @@ async def send_tg_pack_contact_sheets(
         sticker_set = await context.bot.get_sticker_set(sess.data["set_name"])
     except TelegramError as e:
         context.user_data["busy"] = False
-        await status.edit_text(f"⚠️ 讀取貼圖套件失敗：{e}")
+        await _safe_edit_status(
+            status,
+            f"⚠️ 讀取貼圖套件失敗（{html.escape(selector.format_error_brief(e))}）",
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     stickers = list(sticker_set.stickers)
@@ -1019,62 +1045,73 @@ async def send_tg_pack_contact_sheets(
         async with CONVERSION_SEMAPHORE:
             with tempfile.TemporaryDirectory(prefix="cs_tg_") as tmp_dir:
                 work_dir = Path(tmp_dir)
-                builder = selector.ContactSheetBuilder(work_dir, total_items=total)
                 await progress.update(f"🖼️ 製作緊編號預覽圖（共 {total} 張）…", force=True)
 
-                try:
-                    for idx, sticker in enumerate(stickers, start=1):
-                        if idx == 1 or idx % 8 == 0 or idx == total:
-                            await progress.update(
-                                f"🖼️ 準備縮圖 {idx}/{total}…\n{progress_bar(idx - 1, total)}"
-                            )
-                        thumb_obj = getattr(sticker, "thumbnail", None) or sticker
-                        if thumb_obj is sticker:
-                            ext = (
-                                ".tgs"
-                                if sticker.is_animated
-                                else (".webm" if sticker.is_video else ".webp")
-                            )
-                        else:
-                            ext = ".webp"
-                        thumb_path = work_dir / f"t_{idx:03d}{ext}"
-                        page = None
-                        try:
-                            tg_file = await context.bot.get_file(thumb_obj.file_id)
-                            await tg_file.download_to_drive(custom_path=thumb_path)
-                            page = await asyncio.to_thread(builder.add_from_file, idx, thumb_path)
-                        except Exception as e:
-                            logger.debug("預覽圖略過第 %d 張：%s", idx, e)
-                            page = builder.add_thumbnail(idx, None)
-                        finally:
-                            thumb_path.unlink(missing_ok=True)
-                            gc.collect()
-                        if page is not None:
-                            await _send_contact_sheet_page(context.bot, chat_id, page)
+                async def _fetch_tg_thumb(idx: int, sticker: Sticker, root_dir: Path) -> Path:
+                    thumb_obj = getattr(sticker, "thumbnail", None) or sticker
+                    if thumb_obj is sticker:
+                        ext = (
+                            ".tgs"
+                            if sticker.is_animated
+                            else (".webm" if sticker.is_video else ".webp")
+                        )
+                    else:
+                        ext = ".webp"
+                    thumb_path = root_dir / f"t_{idx:03d}{ext}"
+                    try:
+                        tg_file = await context.bot.get_file(thumb_obj.file_id)
+                        await tg_file.download_to_drive(custom_path=thumb_path)
+                        return thumb_path
+                    except BaseException:
+                        thumb_path.unlink(missing_ok=True)
+                        raise
 
-                    remaining_pages = builder.finish()
-                    for page in remaining_pages:
-                        if page.path.exists():
-                            await _send_contact_sheet_page(context.bot, chat_id, page)
-                except Exception:
-                    builder.finish()
-                    raise
+                async def _on_page(page) -> None:
+                    await _send_contact_sheet_page(context.bot, chat_id, page)
+
+                async def _on_progress(done: int, tot: int, failed: int) -> None:
+                    fail_note = f"（{failed} 個改用佔位格）" if failed > 0 else ""
+                    await progress.update(
+                        f"🖼️ 準備縮圖 {done}/{tot}{fail_note}…\n{progress_bar(done, tot)}"
+                    )
+
+                stats = await selector.stream_contact_sheets_async(
+                    stickers,
+                    work_dir,
+                    _fetch_tg_thumb,
+                    _on_page,
+                    _on_progress,
+                    max_concurrency=3,
+                    item_timeout=15.0,
+                    gc_interval=10,
+                )
 
         SESSIONS.clear_pending_selections(sess.user_id)
         sess.data["awaiting_selection"] = True
-        await status.edit_text(
+        warn_line = (
+            f"\n⚠️ 其中 {stats.failed_items} 張縮圖讀取逾時／失敗，已改用灰色「?」佔位格（仍然可正常自選編號）。"
+            if stats.failed_items > 0
+            else ""
+        )
+        await _safe_edit_status(
+            status,
             f"{build_set_summary(sticker_set)}\n\n"
-            f"🖼️ <b>已發送編號預覽圖（共 {total} 張）！</b>\n"
+            f"🖼️ <b>已發送編號預覽圖（共 {total} 張）！</b>{warn_line}\n"
             f"{SELECT_PROMPT_TEXT}",
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
         )
-    except Exception:
+    except Exception as e:
         logger.exception("生成 TG 貼圖預覽圖失敗")
-        await status.edit_text("⚠️ 生成編號預覽圖失敗，請稍後再試。")
+        await _safe_edit_status(
+            status,
+            f"⚠️ 生成編號預覽圖失敗（原因：{html.escape(selector.format_error_brief(e))}），請稍後再試。",
+            parse_mode=ParseMode.HTML,
+        )
     finally:
         context.user_data["busy"] = False
         gc.collect()
+        selector._trim_malloc()
 
 
 async def send_threads_contact_sheets(
@@ -1083,7 +1120,8 @@ async def send_threads_contact_sheets(
     status: Message,
     sess: UserSession,
 ) -> None:
-    """生成 Threads 多媒體（或單張合集切格）嘅編號預覽圖並等待用戶回覆編號。"""
+    """生成 Threads 多媒體（或單張合集切格）嘅編號預覽圖：限最多 3 個並發下載 + 單張 ? 容錯 + 512MB 安全清理。"""
+    import httpx
     from modules import selector, threads_scraper  # 懶載入
 
     if context.user_data.get("busy"):
@@ -1096,6 +1134,7 @@ async def send_threads_contact_sheets(
     summary = build_threads_summary_html(data)
     progress = ProgressMessage(status, summary)
     chat_id = update.effective_chat.id
+    failed_items = 0
 
     try:
         if CONVERSION_SEMAPHORE.locked():
@@ -1116,14 +1155,16 @@ async def send_threads_contact_sheets(
                     )
                     det = await asyncio.to_thread(sheet_splitter.detect_sprite_sheet, src_img_path)
                     if not det.boxes:
-                        await status.edit_text("⚠️ 未能切割此圖片，請改用單張模式或直接全部轉換。")
+                        await _safe_edit_status(
+                            status, "⚠️ 未能切割此圖片，請改用單張模式或直接全部轉換。"
+                        )
                         return
                     data["sheet_boxes"] = [[b.x0, b.y0, b.x1, b.y1] for b in det.boxes]
                     data["sheet_bg_color"] = list(det.bg_color) if det.bg_color else None
                     data["sheet_transparent_bg"] = det.transparent_bg
 
                     total = len(det.boxes)
-                    builder = selector.ContactSheetBuilder(work_dir, total_items=total)
+                    builder = selector.ContactSheetBuilder(work_dir, total_items=total, gc_interval=10)
                     await progress.update(f"🖼️ 製作緊切割編號預覽圖（共 {total} 格）…", force=True)
                     try:
                         with Image.open(src_img_path) as sheet_im:
@@ -1146,19 +1187,18 @@ async def send_threads_contact_sheets(
                                         92,
                                     )
                                     page = await asyncio.to_thread(
-                                        builder.add_from_file, idx, cell_png
+                                        builder.add_from_file, idx, cell_png, True
                                     )
                                 except Exception as e:
-                                    logger.debug("合集預覽略過第 %d 格：%s", idx, e)
-                                    page = builder.add_thumbnail(idx, None)
-                                finally:
+                                    logger.warning("合集預覽第 %d 格失敗，改用 ? 佔位格：%s", idx, e)
                                     cell_png.unlink(missing_ok=True)
-                                    gc.collect()
+                                    page = await asyncio.to_thread(builder.add_placeholder, idx)
                                 if page is not None:
                                     await _send_contact_sheet_page(context.bot, chat_id, page)
                         for page in builder.finish():
                             if page.path.exists():
                                 await _send_contact_sheet_page(context.bot, chat_id, page)
+                        failed_items = builder.failed_count
                     except Exception:
                         builder.finish()
                         raise
@@ -1167,14 +1207,29 @@ async def send_threads_contact_sheets(
                 else:
                     items = data.get("items", [])
                     total = len(items)
-                    builder = selector.ContactSheetBuilder(work_dir, total_items=total)
                     await progress.update(f"🖼️ 製作緊編號預覽圖（共 {total} 個媒體）…", force=True)
-                    try:
-                        for idx, item in enumerate(items, start=1):
-                            if idx == 1 or idx % 6 == 0 or idx == total:
-                                await progress.update(
-                                    f"🖼️ 下載縮圖 {idx}/{total}…\n{progress_bar(idx - 1, total)}"
-                                )
+
+                    headers = {
+                        **threads_scraper.MEDIA_DOWNLOAD_HEADERS,
+                        "User-Agent": (
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                        ),
+                    }
+                    thumb_max_bytes = 15 * 1024 * 1024
+                    limits = httpx.Limits(max_connections=3, max_keepalive_connections=3)
+                    timeout = httpx.Timeout(12.0, connect=6.0)
+
+                    async with httpx.AsyncClient(
+                        limits=limits,
+                        timeout=timeout,
+                        follow_redirects=True,
+                        headers=headers,
+                    ) as client:
+
+                        async def _fetch_threads_thumb(
+                            idx: int, item: dict[str, Any], root_dir: Path
+                        ) -> Path:
                             thumb_url = item.get("preview_url") or item["url"]
                             url_path = (urlparse(thumb_url).path or "").lower()
                             if url_path.endswith(".gif"):
@@ -1185,44 +1240,94 @@ async def send_threads_contact_sheets(
                                 ext = ".mp4"
                             else:
                                 ext = ".img"
-                            raw_path = work_dir / f"m_{idx:03d}{ext}"
-                            page = None
+                            raw_path = root_dir / f"m_{idx:03d}{ext}"
                             try:
-                                await asyncio.to_thread(
-                                    threads_scraper.download_media_to_path, thumb_url, raw_path
-                                )
-                                page = await asyncio.to_thread(builder.add_from_file, idx, raw_path)
-                            except Exception as e:
-                                logger.debug("Threads 預覽略過第 %d 個：%s", idx, e)
-                                page = builder.add_thumbnail(idx, None)
-                            finally:
+                                need_fallback = False
+                                async with client.stream("GET", thumb_url) as resp:
+                                    if resp.status_code in (401, 403, 429):
+                                        need_fallback = True
+                                    elif resp.status_code >= 400:
+                                        resp.raise_for_status()
+                                    else:
+                                        ctype = (resp.headers.get("content-type") or "").lower()
+                                        if ctype.startswith("text/html"):
+                                            need_fallback = True
+                                        else:
+                                            written = 0
+                                            with raw_path.open("wb") as fh:
+                                                async for chunk in resp.aiter_bytes(65536):
+                                                    if not chunk:
+                                                        continue
+                                                    written += len(chunk)
+                                                    if written > thumb_max_bytes:
+                                                        raise OSError("預覽縮圖超過 15MB 上限")
+                                                    fh.write(chunk)
+                                            if written > 0:
+                                                return raw_path
+                                            need_fallback = True
+
+                                if need_fallback:
+                                    raw_path.unlink(missing_ok=True)
+                                    await asyncio.to_thread(
+                                        threads_scraper.download_media_to_path,
+                                        thumb_url,
+                                        raw_path,
+                                        12.0,
+                                    )
+                                    return raw_path
+                                raise OSError("下載預覽縮圖失敗")
+                            except BaseException:
                                 raw_path.unlink(missing_ok=True)
-                                gc.collect()
-                            if page is not None:
-                                await _send_contact_sheet_page(context.bot, chat_id, page)
-                        for page in builder.finish():
-                            if page.path.exists():
-                                await _send_contact_sheet_page(context.bot, chat_id, page)
-                    except Exception:
-                        builder.finish()
-                        raise
+                                raise
+
+                        async def _on_page(page) -> None:
+                            await _send_contact_sheet_page(context.bot, chat_id, page)
+
+                        async def _on_progress(done: int, tot: int, failed: int) -> None:
+                            fail_note = f"（{failed} 個改用佔位格）" if failed > 0 else ""
+                            await progress.update(
+                                f"🖼️ 下載縮圖 {done}/{tot}{fail_note}…\n{progress_bar(done, tot)}"
+                            )
+
+                        stats = await selector.stream_contact_sheets_async(
+                            items,
+                            work_dir,
+                            _fetch_threads_thumb,
+                            _on_page,
+                            _on_progress,
+                            max_concurrency=3,
+                            item_timeout=15.0,
+                            gc_interval=10,
+                        )
+                        failed_items = stats.failed_items
 
         SESSIONS.clear_pending_selections(sess.user_id)
         sess.data["awaiting_selection"] = True
         total_shown = len(data.get("sheet_boxes") or []) if scope == "sheet" else len(data.get("items", []))
-        await status.edit_text(
+        warn_line = (
+            f"\n⚠️ 其中 {failed_items} 個項目下載逾時／失敗，已改用灰色「?」佔位格（仍然可正常自選編號）。"
+            if failed_items > 0
+            else ""
+        )
+        await _safe_edit_status(
+            status,
             f"{summary}\n\n"
-            f"🖼️ <b>已發送編號預覽圖（共 {total_shown} 個）！</b>\n"
+            f"🖼️ <b>已發送編號預覽圖（共 {total_shown} 個）！</b>{warn_line}\n"
             f"{SELECT_PROMPT_TEXT}",
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
         )
-    except Exception:
+    except Exception as e:
         logger.exception("生成 Threads 預覽圖失敗")
-        await status.edit_text("⚠️ 生成編號預覽圖失敗，請稍後再試。")
+        await _safe_edit_status(
+            status,
+            f"⚠️ 生成編號預覽圖失敗（原因：{html.escape(selector.format_error_brief(e))}），請稍後再試。",
+            parse_mode=ParseMode.HTML,
+        )
     finally:
         context.user_data["busy"] = False
         gc.collect()
+        selector._trim_malloc()
 
 
 async def send_upload_sheet_contact_sheets(
@@ -1263,7 +1368,7 @@ async def send_upload_sheet_contact_sheets(
                 bg_color = (bg_list[0], bg_list[1], bg_list[2]) if bg_list else None
                 transparent_bg = bool(data.get("transparent_bg", False))
 
-                builder = selector.ContactSheetBuilder(work_dir, total_items=total)
+                builder = selector.ContactSheetBuilder(work_dir, total_items=total, gc_interval=10)
                 await progress.update(f"🖼️ 製作緊編號預覽圖（共 {total} 格）…", force=True)
                 try:
                     with Image.open(src_path) as sheet_im:
@@ -1289,14 +1394,12 @@ async def send_upload_sheet_contact_sheets(
                                     92,
                                 )
                                 page = await asyncio.to_thread(
-                                    builder.add_from_file, idx, cell_png
+                                    builder.add_from_file, idx, cell_png, True
                                 )
                             except Exception as e:
-                                logger.debug("合集預覽略過第 %d 格：%s", idx, e)
-                                page = builder.add_thumbnail(idx, None)
-                            finally:
+                                logger.warning("合集預覽第 %d 格失敗，改用 ? 佔位格：%s", idx, e)
                                 cell_png.unlink(missing_ok=True)
-                                gc.collect()
+                                page = await asyncio.to_thread(builder.add_placeholder, idx)
                             if page is not None:
                                 await _send_contact_sheet_page(context.bot, chat_id, page)
 
@@ -1311,18 +1414,29 @@ async def send_upload_sheet_contact_sheets(
 
         SESSIONS.clear_pending_selections(sess.user_id)
         sess.data["awaiting_selection"] = True
-        await status.edit_text(
+        warn_line = (
+            f"\n⚠️ 其中 {builder.failed_count} 格製作失敗，已改用灰色「?」佔位格（仍然可正常自選編號）。"
+            if builder.failed_count > 0
+            else ""
+        )
+        await _safe_edit_status(
+            status,
             f"{summary}\n\n"
-            f"🖼️ <b>已發送編號預覽圖（共 {total} 格）！</b>\n"
+            f"🖼️ <b>已發送編號預覽圖（共 {total} 格）！</b>{warn_line}\n"
             f"{SELECT_PROMPT_TEXT}",
             parse_mode=ParseMode.HTML,
         )
-    except Exception:
+    except Exception as e:
         logger.exception("生成合集預覽圖失敗")
-        await status.edit_text("⚠️ 生成編號預覽圖失敗，請稍後再試。")
+        await _safe_edit_status(
+            status,
+            f"⚠️ 生成編號預覽圖失敗（原因：{html.escape(selector.format_error_brief(e))}），請稍後再試。",
+            parse_mode=ParseMode.HTML,
+        )
     finally:
         context.user_data["busy"] = False
         gc.collect()
+        selector._trim_malloc()
 
 
 async def _emit_clean_png_to_targets(
@@ -2137,7 +2251,8 @@ async def send_line_contact_sheets(
     status: Message,
     sess: UserSession,
 ) -> None:
-    """逐張串流下載 LINE 預覽縮圖並生成編號預覽圖，之後等待用戶回覆編號。"""
+    """有限並發下載 LINE 預覽縮圖並生成編號預覽圖，單張失敗改用 ? 佔位格，嚴控 512MB RAM。"""
+    import httpx
     from modules import line_scraper, selector  # 懶載入
 
     if context.user_data.get("busy"):
@@ -2159,15 +2274,20 @@ async def send_line_contact_sheets(
         async with CONVERSION_SEMAPHORE:
             with tempfile.TemporaryDirectory(prefix="cs_ln_") as tmp_dir:
                 work_dir = Path(tmp_dir)
-                builder = selector.ContactSheetBuilder(work_dir, total_items=total)
                 await progress.update(f"🖼️ 製作緊編號預覽圖（共 {total} 個）…", force=True)
 
-                try:
-                    for idx, item in enumerate(items, start=1):
-                        if idx == 1 or idx % 8 == 0 or idx == total:
-                            await progress.update(
-                                f"🖼️ 下載縮圖 {idx}/{total}…\n{progress_bar(idx - 1, total)}"
-                            )
+                limits = httpx.Limits(max_connections=3, max_keepalive_connections=3)
+                timeout = httpx.Timeout(12.0, connect=6.0)
+                async with httpx.AsyncClient(
+                    limits=limits,
+                    timeout=timeout,
+                    follow_redirects=True,
+                    headers=line_scraper._DEFAULT_HEADERS,
+                ) as client:
+
+                    async def _fetch_line_thumb(
+                        idx: int, item: dict[str, Any], root_dir: Path
+                    ) -> Path:
                         cand_urls = [
                             u
                             for u in dict.fromkeys(
@@ -2175,46 +2295,78 @@ async def send_line_contact_sheets(
                             )
                             if u
                         ]
-                        thumb_path = work_dir / f"ln_{idx:03d}.png"
-                        page = None
+                        thumb_path = root_dir / f"ln_{idx:03d}.png"
+                        last_err = "無可用連結"
                         try:
-                            await asyncio.to_thread(
-                                line_scraper.download_line_asset, cand_urls, thumb_path
-                            )
-                            page = await asyncio.to_thread(
-                                builder.add_from_file, idx, thumb_path
-                            )
-                        except Exception as e:
-                            logger.debug("LINE 預覽略過第 %d 個：%s", idx, e)
-                            page = builder.add_thumbnail(idx, None)
-                        finally:
+                            for cand in cand_urls:
+                                try:
+                                    async with client.stream("GET", cand) as resp:
+                                        if resp.status_code != 200:
+                                            last_err = f"HTTP {resp.status_code}"
+                                            continue
+                                        written = 0
+                                        with thumb_path.open("wb") as fh:
+                                            async for chunk in resp.aiter_bytes(65536):
+                                                if chunk:
+                                                    fh.write(chunk)
+                                                    written += len(chunk)
+                                        if written > 0:
+                                            return thumb_path
+                                        last_err = "回傳空白檔案"
+                                except (httpx.HTTPError, OSError) as exc:
+                                    last_err = selector.format_error_brief(exc)
+                                thumb_path.unlink(missing_ok=True)
+                            raise line_scraper.LineScraperError(f"下載 LINE 縮圖失敗：{last_err}")
+                        except BaseException:
                             thumb_path.unlink(missing_ok=True)
-                            gc.collect()
-                        if page is not None:
-                            await _send_contact_sheet_page(context.bot, chat_id, page)
+                            raise
 
-                    for page in builder.finish():
-                        if page.path.exists():
-                            await _send_contact_sheet_page(context.bot, chat_id, page)
-                except Exception:
-                    builder.finish()
-                    raise
+                    async def _on_page(page) -> None:
+                        await _send_contact_sheet_page(context.bot, chat_id, page)
+
+                    async def _on_progress(done: int, tot: int, failed: int) -> None:
+                        fail_note = f"（{failed} 個改用佔位格）" if failed > 0 else ""
+                        await progress.update(
+                            f"🖼️ 下載縮圖 {done}/{tot}{fail_note}…\n{progress_bar(done, tot)}"
+                        )
+
+                    stats = await selector.stream_contact_sheets_async(
+                        items,
+                        work_dir,
+                        _fetch_line_thumb,
+                        _on_page,
+                        _on_progress,
+                        max_concurrency=3,
+                        item_timeout=15.0,
+                        gc_interval=10,
+                    )
 
         SESSIONS.clear_pending_selections(sess.user_id)
         sess.data["awaiting_selection"] = True
-        await status.edit_text(
+        warn_line = (
+            f"\n⚠️ 其中 {stats.failed_items} 個項目下載逾時／失敗，已改用灰色「?」佔位格（仍然可正常自選編號）。"
+            if stats.failed_items > 0
+            else ""
+        )
+        await _safe_edit_status(
+            status,
             f"{summary}\n\n"
-            f"🖼️ <b>已發送編號預覽圖（共 {total} 個）！</b>\n"
+            f"🖼️ <b>已發送編號預覽圖（共 {total} 個）！</b>{warn_line}\n"
             f"{SELECT_PROMPT_TEXT}",
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
         )
-    except Exception:
+    except Exception as e:
         logger.exception("生成 LINE 預覽圖失敗")
-        await status.edit_text("⚠️ 生成編號預覽圖失敗，請稍後再試。")
+        await _safe_edit_status(
+            status,
+            f"⚠️ 生成編號預覽圖失敗（原因：{html.escape(selector.format_error_brief(e))}），請稍後再試。",
+            parse_mode=ParseMode.HTML,
+        )
     finally:
         context.user_data["busy"] = False
         gc.collect()
+        selector._trim_malloc()
 
 
 async def run_line_conversion(

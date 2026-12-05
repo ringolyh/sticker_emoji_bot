@@ -10,6 +10,8 @@ modules/selector.py — 編號預覽圖（Contact Sheet）生成與靈活範圍�
 
 from __future__ import annotations
 
+import asyncio
+import ctypes
 import gc
 import io
 import logging
@@ -18,7 +20,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Awaitable, Callable, Sequence
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -32,11 +34,19 @@ CELL_GAP = 4
 HEADER_HEIGHT = 28
 THUMB_MAX_SIZE = 90
 
+MAX_DOWNLOAD_CONCURRENCY = 3
+GC_EVERY_N_ITEMS = 10
+DEFAULT_ITEM_TIMEOUT_SEC = 15.0
+FFMPEG_FRAME_TIMEOUT_SEC = 12.0
+
 CANVAS_BG = (24, 24, 26, 255)
 CHECKER_DARK = (34, 34, 34, 255)    # #222222
 CHECKER_LIGHT = (46, 46, 46, 255)   # #2E2E2E
 BADGE_FILL = (235, 72, 36, 238)     # 高對比橙紅膠囊
 BADGE_TEXT = (255, 255, 255, 255)
+PLACEHOLDER_BG = (76, 76, 84, 255)
+PLACEHOLDER_BORDER = (132, 132, 144, 255)
+PLACEHOLDER_TEXT = (220, 220, 230, 255)
 
 _CANCEL_WORDS = frozenset({"cancel", "取消", "/cancel", "exit", "quit", "stop"})
 _ALL_WORDS = frozenset({"all", "全部", "全選", "全要", "*"})
@@ -169,19 +179,107 @@ def format_index_summary(indices: Sequence[int]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 記憶體回收 & 錯誤分類輔助函數
+# ---------------------------------------------------------------------------
+_LIBC_CACHE: ctypes.CDLL | None | bool = None
+
+
+def _trim_malloc() -> None:
+    """嘗試呼叫 glibc malloc_trim(0) 將釋放後嘅 C heap 歸還系統（減低 512MB RAM 容器 OOM 風險）。"""
+    global _LIBC_CACHE
+    if _LIBC_CACHE is False:
+        return
+    try:
+        if _LIBC_CACHE is None:
+            libc = ctypes.CDLL("libc.so.6")
+            if not hasattr(libc, "malloc_trim"):
+                _LIBC_CACHE = False
+                return
+            _LIBC_CACHE = libc
+        _LIBC_CACHE.malloc_trim(0)
+    except Exception:
+        _LIBC_CACHE = False
+
+
+def format_error_brief(exc: BaseException | None) -> str:
+    """將異常轉成簡短易明錯誤類型，供 Telegram 提示顯示（完整 traceback 另寫入 logs）。"""
+    if exc is None:
+        return "未知錯誤"
+    cls_name = type(exc).__name__
+    msg = str(exc).strip()
+    lower = msg.lower()
+
+    if (
+        isinstance(exc, (asyncio.TimeoutError, TimeoutError))
+        or "timed out" in lower
+        or "timeout" in cls_name.lower()
+    ):
+        return "連線逾時 (Timeout)"
+    if "retryafter" in cls_name.lower():
+        return "Telegram 限流 (RetryAfter)"
+    if isinstance(exc, MemoryError):
+        return "記憶體不足 (MemoryError)"
+
+    resp = getattr(exc, "response", None)
+    status_code = getattr(resp, "status_code", None)
+    if status_code:
+        return f"下載失敗 (HTTP {status_code})"
+
+    if cls_name in ("ConnectError", "NetworkError", "ReadError"):
+        return f"網絡連線失敗 ({cls_name})"
+    if "http" in cls_name.lower() or cls_name in ("ThreadsScraperError", "LineScraperError"):
+        return f"下載失敗 ({cls_name})"
+    if isinstance(exc, OSError):
+        return f"檔案／圖片讀取失敗 ({cls_name})"
+
+    if msg:
+        short = msg.replace("\n", " ")[:80]
+        return f"{cls_name}: {short}"
+    return cls_name
+
+
+# ---------------------------------------------------------------------------
 # 縮圖擷取（圖片／動圖／影片／TGS 只取第 1 幀）
 # ---------------------------------------------------------------------------
+def _load_badge_font(size: int = 15) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    for candidate in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ):
+        if Path(candidate).exists():
+            try:
+                return ImageFont.truetype(candidate, size=size)
+            except OSError:
+                continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
 def _make_placeholder_tile(size: int = THUMB_MAX_SIZE) -> Image.Image:
-    im = Image.new("RGBA", (size, size), (65, 65, 70, 255))
+    """建立灰色圓角 `?` 佔位符縮圖，用於單張下載失敗或 Timeout 時替補。"""
+    im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(im)
-    draw.rectangle((4, 4, size - 5, size - 5), outline=(140, 140, 150, 255), width=2)
-    draw.line((16, 16, size - 17, size - 17), fill=(180, 180, 185, 255), width=2)
-    draw.line((size - 17, 16, 16, size - 17), fill=(180, 180, 185, 255), width=2)
+    draw.rounded_rectangle(
+        (2, 2, size - 3, size - 3),
+        radius=10,
+        fill=PLACEHOLDER_BG,
+        outline=PLACEHOLDER_BORDER,
+        width=2,
+    )
+    q_font = _load_badge_font(max(24, int(size * 0.42)))
+    tb = draw.textbbox((0, 0), "?", font=q_font)
+    tw = max(1, tb[2] - tb[0])
+    th = max(1, tb[3] - tb[1])
+    qx = (size - tw) / 2 - tb[0]
+    qy = (size - th) / 2 - tb[1]
+    draw.text((qx, qy), "?", font=q_font, fill=PLACEHOLDER_TEXT)
     return im
 
 
 def _extract_video_first_frame(src: Path, max_size: int) -> Image.Image:
-    """用 FFmpeg 只擷取影片第 1 幀 PNG（優先 libvpx-vp9 保留透明通道）。"""
+    """用單執行緒 FFmpeg 只擷取影片第 1 幀 PNG（優先 libvpx-vp9 保留透明通道，設逾時保護）。"""
     suffix = src.suffix.lower()
     decoders: list[list[str]] = [["-c:v", "libvpx-vp9"], []] if suffix == ".webm" else [[]]
     vf = f"scale={max_size}:{max_size}:force_original_aspect_ratio=decrease:flags=lanczos"
@@ -189,6 +287,7 @@ def _extract_video_first_frame(src: Path, max_size: int) -> Image.Image:
     for dec in decoders:
         cmd = [
             "ffmpeg", "-y", "-v", "error",
+            "-threads", "1",
             *dec, "-i", str(src),
             "-vframes", "1",
             "-vf", vf,
@@ -196,7 +295,7 @@ def _extract_video_first_frame(src: Path, max_size: int) -> Image.Image:
             "-vcodec", "png",
             "pipe:1",
         ]
-        proc = subprocess.run(cmd, capture_output=True)
+        proc = subprocess.run(cmd, capture_output=True, timeout=FFMPEG_FRAME_TIMEOUT_SEC)
         if proc.returncode == 0 and proc.stdout:
             buf = io.BytesIO(proc.stdout)
             try:
@@ -209,12 +308,9 @@ def _extract_video_first_frame(src: Path, max_size: int) -> Image.Image:
     raise OSError(f"FFmpeg 未能讀取第 1 幀：{src.name}")
 
 
-def extract_first_frame_thumbnail(src: Path, max_size: int = THUMB_MAX_SIZE) -> Image.Image:
+def _extract_first_frame_or_none(src: Path, max_size: int = THUMB_MAX_SIZE) -> Image.Image | None:
     """
-    從單個檔案抽取縮圖第 1 幀並縮放至 <= max_size：
-      • .tgs：懶載入 rlottie_python 渲染 frame 0
-      • .webm / .mp4 / .mov：FFmpeg 取第 1 幀
-      • 靜態/動態圖片（.webp / .gif / .png / .jpg）：Pillow seek(0) 取第 1 幀
+    安全抽取單個檔案第 1 幀並縮放至 <= max_size；失敗或 Timeout 回傳 None（由呼出方貼上佔位格）。
     """
     suffix = src.suffix.lower()
     try:
@@ -241,6 +337,8 @@ def extract_first_frame_thumbnail(src: Path, max_size: int = THUMB_MAX_SIZE) -> 
 
         try:
             with Image.open(src) as im:
+                if (im.format or "").upper() == "JPEG":
+                    im.draft("RGB", (max_size * 2, max_size * 2))
                 im.seek(0)
                 rgba = im.convert("RGBA")
             rgba.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
@@ -248,29 +346,21 @@ def extract_first_frame_thumbnail(src: Path, max_size: int = THUMB_MAX_SIZE) -> 
         except OSError:
             return _extract_video_first_frame(src, max_size)
     except Exception as e:
-        logger.debug("抽取縮圖失敗 (%s)，改用佔位圖：%s", src.name, e)
-        return _make_placeholder_tile(max_size)
+        logger.debug("抽取縮圖失敗 (%s)，改用 ? 佔位格：%s", src.name, e)
+        return None
+
+
+def extract_first_frame_thumbnail(src: Path, max_size: int = THUMB_MAX_SIZE) -> Image.Image:
+    """從單個檔案抽取第 1 幀縮圖；若失敗則回傳灰色 ? 佔位符圖片。"""
+    thumb = _extract_first_frame_or_none(src, max_size=max_size)
+    if thumb is not None:
+        return thumb
+    return _make_placeholder_tile(max_size)
 
 
 # ---------------------------------------------------------------------------
 # 預覽圖格線渲染器（每頁最多 50 個，低 RAM 串流寫入）
 # ---------------------------------------------------------------------------
-def _load_badge_font(size: int = 15) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
-    for candidate in (
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    ):
-        if Path(candidate).exists():
-            try:
-                return ImageFont.truetype(candidate, size=size)
-            except OSError:
-                continue
-    try:
-        return ImageFont.load_default(size=size)
-    except TypeError:
-        return ImageFont.load_default()
-
-
 def _build_checker_tile(size: int = CELL_SIZE, square: int = 10) -> Image.Image:
     """建立 100×100 深灰棋盤格背景，確保純白與純黑貼圖都能清晰顯示。"""
     tile = Image.new("RGBA", (size, size), CHECKER_DARK)
@@ -288,17 +378,26 @@ def _build_checker_tile(size: int = CELL_SIZE, square: int = 10) -> Image.Image:
 class ContactSheetBuilder:
     """
     串流式編號預覽圖生成器（每次記憶體只保留 1 張當前頁面畫布同 1 張縮圖）。
+    每貼完 1 張即關閉縮圖 Image，每滿 gc_interval 張呼叫 gc.collect() + malloc_trim()，
     每滿 50 項或呼叫 finish() 時即刻輸出 PNG 並釋放該頁記憶體。
     """
 
-    def __init__(self, output_dir: Path, total_items: int, start_index: int = 1):
+    def __init__(
+        self,
+        output_dir: Path,
+        total_items: int,
+        start_index: int = 1,
+        gc_interval: int = GC_EVERY_N_ITEMS,
+    ):
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.total_items = max(0, total_items)
         self.start_index = start_index
         self.total_pages = max(1, math.ceil(self.total_items / ITEMS_PER_PAGE))
+        self._gc_interval = max(0, int(gc_interval))
 
         self._checker = _build_checker_tile(CELL_SIZE)
+        self._placeholder = _make_placeholder_tile(THUMB_MAX_SIZE)
         self._badge_font = _load_badge_font(15)
         self._header_font = _load_badge_font(14)
 
@@ -309,6 +408,8 @@ class ContactSheetBuilder:
         self._page_start_idx = start_index
         self._page_end_idx = start_index - 1
         self._slot_in_page = 0
+        self.failed_count = 0
+        self._processed_count = 0
 
     def _start_new_page(self, first_item_number: int) -> None:
         remaining = max(1, (self.start_index + self.total_items) - first_item_number)
@@ -358,10 +459,14 @@ class ContactSheetBuilder:
         self._current_page_num += 1
         self._slot_in_page = 0
         gc.collect()
+        _trim_malloc()
         return page
 
     def add_thumbnail(self, item_number: int, thumb: Image.Image | None) -> ContactSheetPage | None:
-        """將單張縮圖貼入目前預覽頁，貼完即 close()；滿 50 格時會回傳該頁 ContactSheetPage。"""
+        """
+        將單張縮圖（若為 None 則改貼灰色 `?` 佔位符）貼入目前預覽頁並即時 close()。
+        每處理 gc_interval 張自動呼叫 gc.collect() + malloc_trim()；滿 50 格即回傳該頁。
+        """
         try:
             if self._page_canvas is None:
                 self._start_new_page(item_number)
@@ -372,9 +477,17 @@ class ContactSheetBuilder:
             cx = CELL_GAP + col * (CELL_SIZE + CELL_GAP)
             cy = HEADER_HEIGHT + CELL_GAP + row * (CELL_SIZE + CELL_GAP)
 
-            self._page_canvas.paste(self._checker, (cx, cy))
+            if self._checker is not None:
+                self._page_canvas.paste(self._checker, (cx, cy))
 
-            if thumb is not None:
+            if thumb is None:
+                self.failed_count += 1
+                tile = self._placeholder
+                if tile is not None:
+                    ox = cx + (CELL_SIZE - tile.width) // 2
+                    oy = cy + (CELL_SIZE - tile.height) // 2
+                    self._page_canvas.paste(tile, (ox, oy), tile)
+            else:
                 if thumb.mode != "RGBA":
                     converted = thumb.convert("RGBA")
                     thumb.close()
@@ -410,22 +523,35 @@ class ContactSheetBuilder:
 
             self._page_end_idx = item_number
             self._slot_in_page += 1
+            self._processed_count += 1
 
-            if self._slot_in_page >= ITEMS_PER_PAGE:
-                return self._flush_current_page()
-            return None
+            flushed = self._flush_current_page() if self._slot_in_page >= ITEMS_PER_PAGE else None
+            if flushed is None and self._gc_interval > 0 and self._processed_count % self._gc_interval == 0:
+                gc.collect()
+                _trim_malloc()
+            return flushed
         finally:
             if thumb is not None:
                 thumb.close()
             del thumb
 
-    def add_from_file(self, item_number: int, path: Path) -> ContactSheetPage | None:
-        """由檔案擷取第 1 幀縮圖並加入預覽頁。"""
-        thumb = extract_first_frame_thumbnail(path, max_size=THUMB_MAX_SIZE)
-        return self.add_thumbnail(item_number, thumb)
+    def add_placeholder(self, item_number: int) -> ContactSheetPage | None:
+        """明確加入一格灰色 `?` 佔位符。"""
+        return self.add_thumbnail(item_number, None)
+
+    def add_from_file(
+        self, item_number: int, path: Path, unlink_after: bool = False
+    ) -> ContactSheetPage | None:
+        """由檔案擷取第 1 幀縮圖加入預覽頁；若失敗自動改用 ? 佔位格，可選擇處理後立即刪檔。"""
+        try:
+            thumb = _extract_first_frame_or_none(path, max_size=THUMB_MAX_SIZE)
+            return self.add_thumbnail(item_number, thumb)
+        finally:
+            if unlink_after:
+                path.unlink(missing_ok=True)
 
     def finish(self) -> list[ContactSheetPage]:
-        """完成最後一頁（如有剩餘）並釋放內部繪圖暫存。"""
+        """完成最後一頁（如有剩餘）並釋放所有內部繪圖暫存。"""
         try:
             self._flush_current_page()
             return list(self._pages)
@@ -433,11 +559,15 @@ class ContactSheetBuilder:
             if self._checker is not None:
                 self._checker.close()
                 self._checker = None
+            if self._placeholder is not None:
+                self._placeholder.close()
+                self._placeholder = None
             if self._page_canvas is not None:
                 self._page_canvas.close()
                 self._page_canvas = None
             self._page_draw = None
             gc.collect()
+            _trim_malloc()
 
 
 def generate_contact_sheets(
@@ -446,7 +576,7 @@ def generate_contact_sheets(
     start_index: int = 1,
 ) -> list[ContactSheetPage]:
     """
-    從檔案路徑清單或縮圖回呼清單，串流生成多頁編號預覽圖（每頁最多 50 個）。
+    從檔案路徑清單或縮圖回呼清單，串流生成多頁編號預覽圖（單張出錯自動補 `?` 佔位符，不中斷整體）。
     """
     builder = ContactSheetBuilder(
         output_dir=output_dir,
@@ -456,17 +586,124 @@ def generate_contact_sheets(
     try:
         for offset, src in enumerate(sources):
             item_no = start_index + offset
-            if isinstance(src, Path):
-                builder.add_from_file(item_no, src)
-            elif callable(src):
-                produced = src()
-                if isinstance(produced, Path):
-                    builder.add_from_file(item_no, produced)
+            try:
+                if isinstance(src, Path):
+                    builder.add_from_file(item_no, src)
+                elif callable(src):
+                    produced = src()
+                    if isinstance(produced, Path):
+                        builder.add_from_file(item_no, produced)
+                    else:
+                        builder.add_thumbnail(item_no, produced)
                 else:
-                    builder.add_thumbnail(item_no, produced)
-            else:
-                builder.add_thumbnail(item_no, _make_placeholder_tile())
+                    builder.add_placeholder(item_no)
+            except Exception as exc:
+                logger.warning("生成預覽第 %d 項失敗，改用 ? 佔位符：%s", item_no, exc)
+                builder.add_placeholder(item_no)
         return builder.finish()
+    except Exception:
+        builder.finish()
+        raise
+
+
+@dataclass
+class ContactSheetRunStats:
+    """串流預覽圖批次生成結果統計。"""
+
+    total_items: int
+    pages_emitted: int
+    failed_items: int
+
+
+async def stream_contact_sheets_async(
+    items: Sequence[Any],
+    work_dir: Path,
+    fetcher: Callable[[int, Any, Path], Awaitable[Path | None]],
+    on_page_ready: Callable[[ContactSheetPage], Awaitable[None]],
+    on_progress: Callable[[int, int, int], Awaitable[None]] | None = None,
+    *,
+    max_concurrency: int = MAX_DOWNLOAD_CONCURRENCY,
+    item_timeout: float = DEFAULT_ITEM_TIMEOUT_SEC,
+    gc_interval: int = GC_EVERY_N_ITEMS,
+    start_index: int = 1,
+) -> ContactSheetRunStats:
+    """
+    以有界並發（最多 3 個同時下載）分批擷取縮圖並依原順序串流繪製及傳送預覽頁：
+      • 任一項目下載失敗／Timeout／毀損都不會中斷任務，自動填上灰色 `?` 佔位符
+      • 最多只有 max_concurrency 個暫存檔同時存在磁碟，繪完即刪檔並 close() Image
+      • 每處理 gc_interval 張自動呼叫 gc.collect() + malloc_trim()
+    """
+    total = len(items)
+    concurrency = max(1, min(MAX_DOWNLOAD_CONCURRENCY, int(max_concurrency)))
+    sem = asyncio.Semaphore(concurrency)
+    builder = ContactSheetBuilder(
+        work_dir, total_items=total, start_index=start_index, gc_interval=gc_interval
+    )
+    pages_emitted = 0
+
+    async def _fetch_one(item_no: int, item: Any) -> tuple[int, Path | None, Exception | None]:
+        async with sem:
+            try:
+                path = await asyncio.wait_for(
+                    fetcher(item_no, item, work_dir),
+                    timeout=item_timeout,
+                )
+                return item_no, path, None
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                return item_no, None, exc
+
+    try:
+        for batch_start in range(0, total, concurrency):
+            batch = items[batch_start : batch_start + concurrency]
+            tasks = [
+                _fetch_one(start_index + batch_start + offset, item)
+                for offset, item in enumerate(batch)
+            ]
+            results = await asyncio.gather(*tasks)
+
+            for item_no, path, err in results:
+                page: ContactSheetPage | None = None
+                if err is not None or path is None or not path.exists():
+                    reason = format_error_brief(err) if err is not None else "下載結果為空"
+                    logger.warning("預覽縮圖第 %d 項跳過（%s），改用 ? 佔位符", item_no, reason)
+                    if path is not None:
+                        path.unlink(missing_ok=True)
+                    page = await asyncio.to_thread(builder.add_placeholder, item_no)
+                else:
+                    try:
+                        page = await asyncio.to_thread(
+                            builder.add_from_file, item_no, path, True
+                        )
+                    except Exception as exc:
+                        logger.warning("預覽縮圖第 %d 項貼圖失敗：%s", item_no, exc)
+                        path.unlink(missing_ok=True)
+                        page = await asyncio.to_thread(builder.add_placeholder, item_no)
+
+                if page is not None:
+                    pages_emitted += 1
+                    await on_page_ready(page)
+
+            if on_progress is not None:
+                done = min(total, batch_start + len(batch))
+                if done == len(batch) or done % 6 == 0 or done == total:
+                    try:
+                        await on_progress(done, total, builder.failed_count)
+                    except Exception:
+                        pass
+
+        remaining_pages = builder.finish()
+        for page in remaining_pages:
+            if page.path.exists():
+                pages_emitted += 1
+                await on_page_ready(page)
+
+        return ContactSheetRunStats(
+            total_items=total,
+            pages_emitted=pages_emitted,
+            failed_items=builder.failed_count,
+        )
     except Exception:
         builder.finish()
         raise

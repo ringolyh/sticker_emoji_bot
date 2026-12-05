@@ -1130,6 +1130,106 @@ class TestSelector(unittest.TestCase):
                 self.assertEqual(im2.format, "PNG")
                 self.assertEqual(im2.size, (524, 344))
 
+    def test_stream_contact_sheets_160_items_concurrency_placeholder_and_gc(self) -> None:
+        import gc
+        from modules import selector
+
+        items = list(range(1, 161))
+        in_flight = 0
+        max_in_flight = 0
+        emitted_pages: list[tuple[int, int, int, int, int]] = []
+        cell3_center_colors: list[tuple[int, int, int]] = []
+
+        async def _run_test() -> selector.ContactSheetRunStats:
+            with tempfile.TemporaryDirectory() as td:
+                work_dir = Path(td)
+
+                async def _fetcher(idx: int, item: int, root_dir: Path) -> Path:
+                    nonlocal in_flight, max_in_flight
+                    in_flight += 1
+                    max_in_flight = max(max_in_flight, in_flight)
+                    try:
+                        await asyncio.sleep(0.01)
+                        if idx == 3:
+                            raise TimeoutError("simulated timeout")
+                        if idx == 7:
+                            await asyncio.sleep(0.8)  # hits item_timeout=0.25
+                        if idx == 52:
+                            raise OSError("simulated network error")
+                        p = root_dir / f"item_{idx:03d}.png"
+                        if idx == 105:
+                            p.write_bytes(b"corrupt-not-an-image")
+                            return p
+                        im = Image.new("RGBA", (64, 64), ((idx * 29) % 255, 140, 210, 255))
+                        im.save(p, "PNG")
+                        im.close()
+                        return p
+                    finally:
+                        in_flight -= 1
+
+                async def _on_page(page: selector.ContactSheetPage) -> None:
+                    self.assertTrue(page.path.exists())
+                    emitted_pages.append(
+                        (
+                            page.page_num,
+                            page.total_pages,
+                            page.start_index,
+                            page.end_index,
+                            page.item_count,
+                        )
+                    )
+                    if page.page_num == 1:
+                        # Cell #3 is col=2, row=0 -> cx = 4 + 2*(100+4) = 212, cy = 28 + 4 = 32
+                        with Image.open(page.path) as p1:
+                            crop = p1.crop((212 + 25, 32 + 25, 212 + 75, 32 + 75))
+                            colors = {crop.getpixel((x, y)) for x in range(crop.width) for y in range(crop.height)}
+                            cell3_center_colors.extend(list(colors))
+                            crop.close()
+                    page.path.unlink(missing_ok=True)
+
+                with mock.patch("modules.selector.gc.collect", wraps=gc.collect) as mock_gc:
+                    stats = await selector.stream_contact_sheets_async(
+                        items,
+                        work_dir,
+                        _fetcher,
+                        _on_page,
+                        max_concurrency=3,
+                        item_timeout=0.25,
+                        gc_interval=10,
+                    )
+                self.assertGreaterEqual(mock_gc.call_count, 16)
+                # Ensure all temp downloads & page files were cleaned up
+                leftovers = list(work_dir.iterdir())
+                self.assertEqual(leftovers, [], f"Leftover temp files: {leftovers}")
+                return stats
+
+        stats = asyncio.run(_run_test())
+        self.assertEqual(stats.total_items, 160)
+        self.assertEqual(stats.pages_emitted, 4)
+        self.assertEqual(stats.failed_items, 4)
+        self.assertGreaterEqual(max_in_flight, 2)
+        self.assertLessEqual(max_in_flight, 3)
+        self.assertEqual(
+            emitted_pages,
+            [
+                (1, 4, 1, 50, 50),
+                (2, 4, 51, 100, 50),
+                (3, 4, 101, 150, 50),
+                (4, 4, 151, 160, 10),
+            ],
+        )
+        # Verify gray '?' placeholder background and crisp '?' glyph pixels are drawn on cell #3
+        self.assertIn(selector.PLACEHOLDER_BG[:3], cell3_center_colors)
+        self.assertIn(selector.PLACEHOLDER_TEXT[:3], cell3_center_colors)
+
+    def test_format_error_brief_categories(self) -> None:
+        from modules import selector
+
+        self.assertIn("Timeout", selector.format_error_brief(TimeoutError("timed out")))
+        self.assertIn("MemoryError", selector.format_error_brief(MemoryError()))
+        self.assertIn("讀取失敗", selector.format_error_brief(OSError("broken stream")))
+        self.assertIn("RuntimeError: boom", selector.format_error_brief(RuntimeError("boom")))
+
 
 class TestLazyImportsAndIntegration(unittest.TestCase):
     def test_main_does_not_eagerly_import_heavy_modules(self) -> None:
