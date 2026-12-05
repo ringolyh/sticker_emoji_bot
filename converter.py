@@ -261,23 +261,23 @@ def _read_webp_frame_durations_ms(path: Path) -> list[int]:
 
 
 def measure_pillow_animation_duration(path: Path) -> float:
-    """用 RIFF ANMF / Pillow 累計 GIF 與動態 WebP 所有影格 delay，回傳實際總秒數。"""
+    """用 RIFF ANMF / Pillow 累計 GIF、APNG 與動態 WebP 所有影格 delay，回傳實際總秒數。"""
     webp_durs = _read_webp_frame_durations_ms(path)
     if webp_durs:
         return sum(webp_durs) / 1000.0
 
-    total_ms = 0
+    total_ms = 0.0
     try:
         with Image.open(path) as im:
             n_frames = max(1, int(getattr(im, "n_frames", 1)))
             fmt_upper = (im.format or "").upper()
-            default_ms = 100 if fmt_upper == "GIF" else 80
+            default_ms = 100.0 if fmt_upper == "GIF" else 80.0
             for idx in range(n_frames):
                 im.seek(idx)
                 if fmt_upper == "WEBP" and "duration" not in im.info:
                     im.load()
-                dur = int(im.info.get("duration", 0) or default_ms)
-                total_ms += max(20, dur)
+                dur = float(im.info.get("duration", 0) or default_ms)
+                total_ms += max(20.0, dur)
     except OSError:
         return 0.0
     return total_ms / 1000.0
@@ -380,7 +380,7 @@ def probe_video(path: Path) -> dict:
     codec_name = video.get("codec_name", "")
     if duration <= 0 and (
         path.suffix.lower() in (".gif", ".webp", ".png", ".apng")
-        or codec_name == "gif"
+        or codec_name in ("gif", "apng")
     ):
         duration = measure_pillow_animation_duration(path)
     if duration <= 0:

@@ -95,6 +95,13 @@ THREADS_URL_DETECT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 輕量 LINE Sticker / Emoji URL 偵測正則（不觸發 httpx / line_scraper 載入）
+LINE_URL_DETECT_RE = re.compile(
+    r"https?://(?:(?:www\.)?line\.me/S/(?:sticker/\d+[^\s]*|emoji/?\?[^\s]*)|"
+    r"store\.line\.me/(?:stickershop|emojishop)/product/[A-Za-z0-9]+[^\s]*)",
+    re.IGNORECASE,
+)
+
 FORMAT_LABELS = {
     "video": "🎬 影片 (.webm)",
     "animated": "✨ 向量動畫 (.tgs)",
@@ -232,6 +239,14 @@ def extract_set_name(text: str) -> str | None:
 def extract_threads_url_light(text: str) -> str | None:
     """輕量正則抽出 Threads 帖文連結（不載入重型套件）。"""
     match = THREADS_URL_DETECT_RE.search(text or "")
+    if not match:
+        return None
+    return match.group(0).rstrip(".,)!?\"'」）】》")
+
+
+def extract_line_url_light(text: str) -> str | None:
+    """輕量正則抽出 LINE 貼圖／表情貼連結（不載入 line_scraper）。"""
+    match = LINE_URL_DETECT_RE.search(text or "")
     if not match:
         return None
     return match.group(0).rstrip(".,)!?\"'」）】》")
@@ -395,6 +410,27 @@ def build_upload_summary_html(data: dict[str, Any]) -> str:
     else:
         lines.append("<b>合集偵測：</b>單張圖片（如有多格亦可嘗試自動切割）")
     return "\n".join(lines)
+
+
+def build_line_summary_html(data: dict[str, Any]) -> str:
+    kind_label = "LINE 表情貼 (Emoji)" if data.get("kind") == "emoji" else "LINE 貼圖"
+    title = html.escape(data.get("title") or "LINE Pack")
+    total = data.get("total_count", 0)
+    res_type = data.get("resource_type") or ("ANIMATION" if data.get("has_animation") else "STATIC")
+    anim_text = (
+        f"✨ 動態貼圖（{html.escape(res_type)}）"
+        if data.get("has_animation")
+        else "🖼️ 靜態透明 PNG"
+    )
+    link = html.escape(data.get("url") or "")
+    link_line = f'\n🔗 <a href="{link}">開啟 LINE 商店頁</a>' if link else ""
+    return (
+        f"🟢 <b>{kind_label}</b>\n\n"
+        f"<b>名稱：</b>{title}\n"
+        f"<b>總數：</b>{total} 個\n"
+        f"<b>類型：</b>{anim_text}（已自動跳過去背）"
+        f"{link_line}"
+    )
 
 
 class ProgressMessage:
@@ -1996,8 +2032,476 @@ async def run_upload_conversion(
 
 
 # ---------------------------------------------------------------------------
+# 流程 F：LINE 貼圖／表情貼網址 → 編號預覽選取 / 自動動畫 → TG / WhatsApp
+# ---------------------------------------------------------------------------
+def _fit_transparent_png(src: Path, dst: Path, canvas_size: int) -> Path:
+    """LINE 透明資源直接跳過去背，只做自動裁切透明邊界並等比置中縮放。"""
+    from PIL import Image
+    from modules import bg_remover  # 懶載入
+
+    fitted: Image.Image | None = None
+    try:
+        with Image.open(src) as opened:
+            opened.seek(0)
+            fitted = bg_remover.autocrop_and_fit(
+                opened,
+                canvas_size=canvas_size,
+                padding_ratio=bg_remover.DEFAULT_PADDING_RATIO,
+                do_autocrop=True,
+            )
+        fitted.save(dst, "PNG", optimize=True)
+        return dst
+    finally:
+        if fitted is not None:
+            fitted.close()
+        del fitted
+        gc.collect()
+
+
+async def handle_line_url(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, url: str
+) -> None:
+    """擷取 LINE Sticker / LINE Emoji 套件中繼資料，並接駁編號預覽與轉換流程。"""
+    message = update.effective_message
+    user = update.effective_user
+    user_id = user.id if user else 0
+    SESSIONS.clear_pending_selections(user_id)
+    status = await message.reply_text("🔍 讀取緊 LINE 貼圖／表情貼資料，請稍候…")
+
+    from modules import line_scraper  # 懶載入
+
+    try:
+        result = await asyncio.to_thread(line_scraper.scrape_line_pack, url)
+    except (line_scraper.LineNotFoundError, line_scraper.LineScraperError) as e:
+        await status.edit_text(f"⚠️ {e}")
+        return
+    except Exception:
+        logger.exception("擷取 LINE 貼圖資料失敗")
+        await status.edit_text("⚠️ 讀取 LINE 貼圖／表情貼時發生未預期錯誤，請稍後再試。")
+        return
+
+    if not result.items:
+        await status.edit_text("ℹ️ 呢個 LINE 套件入面搵唔到任何貼圖項目。")
+        return
+
+    session_data = {
+        "kind": result.kind,
+        "product_id": result.product_id,
+        "title": result.title,
+        "url": result.url,
+        "has_animation": result.has_animation,
+        "resource_type": result.resource_type,
+        "total_count": result.total_count,
+        "anim_mode": "static",
+        "awaiting_selection": False,
+        "items": [
+            {
+                "item_id": item.item_id,
+                "urls": list(item.urls),
+                "preview_url": item.preview_url,
+                "is_animated": item.is_animated,
+            }
+            for item in result.items
+        ],
+    }
+    sess = SESSIONS.create(
+        user_id=user_id,
+        kind="line",
+        data=session_data,
+    )
+    summary = build_line_summary_html(session_data)
+
+    if result.total_count > 1:
+        await status.edit_text(
+            f"{summary}\n\n"
+            f"👇 <b>共有 {result.total_count} 個項目，你想全部轉定自選編號？</b>",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=build_select_choice_keyboard(
+                "ln", sess.session_id, result.total_count
+            ),
+        )
+    else:
+        msg_text, markup = _line_next_prompt_after_items(sess)
+        await status.edit_text(
+            msg_text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=markup,
+        )
+
+
+async def send_line_contact_sheets(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    status: Message,
+    sess: UserSession,
+) -> None:
+    """逐張串流下載 LINE 預覽縮圖並生成編號預覽圖，之後等待用戶回覆編號。"""
+    from modules import line_scraper, selector  # 懶載入
+
+    if context.user_data.get("busy"):
+        await status.edit_text("⏳ 你上一個任務仲處理緊，請等佢完成先再試。")
+        return
+    context.user_data["busy"] = True
+
+    data = sess.data
+    items = data.get("items", [])
+    total = len(items)
+    summary = build_line_summary_html(data)
+    progress = ProgressMessage(status, summary)
+    chat_id = update.effective_chat.id
+
+    try:
+        if CONVERSION_SEMAPHORE.locked():
+            await progress.update("⏳ 系統處理緊另一個任務，預覽圖請求已加入排隊…", force=True)
+
+        async with CONVERSION_SEMAPHORE:
+            with tempfile.TemporaryDirectory(prefix="cs_ln_") as tmp_dir:
+                work_dir = Path(tmp_dir)
+                builder = selector.ContactSheetBuilder(work_dir, total_items=total)
+                await progress.update(f"🖼️ 製作緊編號預覽圖（共 {total} 個）…", force=True)
+
+                try:
+                    for idx, item in enumerate(items, start=1):
+                        if idx == 1 or idx % 8 == 0 or idx == total:
+                            await progress.update(
+                                f"🖼️ 下載縮圖 {idx}/{total}…\n{progress_bar(idx - 1, total)}"
+                            )
+                        cand_urls = [
+                            u
+                            for u in dict.fromkeys(
+                                [item.get("preview_url") or "", *(item.get("urls") or [])]
+                            )
+                            if u
+                        ]
+                        thumb_path = work_dir / f"ln_{idx:03d}.png"
+                        page = None
+                        try:
+                            await asyncio.to_thread(
+                                line_scraper.download_line_asset, cand_urls, thumb_path
+                            )
+                            page = await asyncio.to_thread(
+                                builder.add_from_file, idx, thumb_path
+                            )
+                        except Exception as e:
+                            logger.debug("LINE 預覽略過第 %d 個：%s", idx, e)
+                            page = builder.add_thumbnail(idx, None)
+                        finally:
+                            thumb_path.unlink(missing_ok=True)
+                            gc.collect()
+                        if page is not None:
+                            await _send_contact_sheet_page(context.bot, chat_id, page)
+
+                    for page in builder.finish():
+                        if page.path.exists():
+                            await _send_contact_sheet_page(context.bot, chat_id, page)
+                except Exception:
+                    builder.finish()
+                    raise
+
+        SESSIONS.clear_pending_selections(sess.user_id)
+        sess.data["awaiting_selection"] = True
+        await status.edit_text(
+            f"{summary}\n\n"
+            f"🖼️ <b>已發送編號預覽圖（共 {total} 個）！</b>\n"
+            f"{SELECT_PROMPT_TEXT}",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    except Exception:
+        logger.exception("生成 LINE 預覽圖失敗")
+        await status.edit_text("⚠️ 生成編號預覽圖失敗，請稍後再試。")
+    finally:
+        context.user_data["busy"] = False
+        gc.collect()
+
+
+async def run_line_conversion(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    status: Message,
+    sess: UserSession,
+    target: str,
+) -> None:
+    """串流下載 LINE 貼圖／表情貼並逐張轉檔（動態 APNG → VP9/WebP；靜態 PNG 跳過去背直接縮放或加動畫）。"""
+    user = update.effective_user
+    if context.user_data.get("busy"):
+        await status.edit_text("⏳ 你上一個任務仲處理緊，請等佢完成先再試。")
+        return
+    context.user_data["busy"] = True
+
+    from modules import line_scraper  # 懶載入
+
+    need_wa = target in ("wa", "all")
+    need_tg_sticker = target in ("tg_sticker", "all")
+    need_tg_emoji = target == "tg_emoji"
+    wa_converter = None
+    if need_wa:
+        from modules import wa_converter as _wa_converter
+
+        wa_converter = _wa_converter
+
+    data = sess.data
+    items: list[dict[str, Any]] = data.get("items", [])
+    total = len(items)
+    kind = data.get("kind", "sticker")
+    product_id = data.get("product_id") or "pack"
+    raw_title = data.get("title") or ("LINE Emoji" if kind == "emoji" else "LINE Stickers")
+    has_animation = bool(data.get("has_animation", False))
+    anim_mode = data.get("anim_mode", "static")
+
+    extra_lines = []
+    if not has_animation:
+        extra_lines.append(f"<b>動態效果：</b>{ANIM_MODE_LABELS.get(anim_mode, anim_mode)}")
+    extra_lines.append(f"<b>輸出目標：</b>{OUT_TARGET_LABELS.get(target, target)}")
+
+    header = f"{build_line_summary_html(data)}\n" + "\n".join(extra_lines)
+    progress = ProgressMessage(status, header)
+    failures: list[str] = []
+    notices: list[str] = []
+
+    try:
+        if CONVERSION_SEMAPHORE.locked():
+            await progress.update(
+                "⏳ 系統而家處理緊另一個轉檔任務，你嘅請求已加入排隊，請稍候…",
+                force=True,
+            )
+
+        async with CONVERSION_SEMAPHORE:
+            with tempfile.TemporaryDirectory(prefix="line_job_") as tmp_dir:
+                job_dir = Path(tmp_dir)
+                out_dir = job_dir / "packs"
+                out_dir.mkdir(exist_ok=True)
+
+                bot_username = (await context.bot.get_me()).username or "StickerBot"
+                base_name = f"line_{'em' if kind == 'emoji' else 'st'}_{product_id}"
+
+                tg_uploader: emoji_uploader.EmojiUploader | None = None
+                if need_tg_sticker:
+                    tg_uploader = emoji_uploader.EmojiUploader(
+                        context.bot,
+                        user_id=user.id,
+                        set_name=emoji_uploader.generate_set_name(base_name, bot_username),
+                        title=emoji_uploader.build_title(raw_title, tag=" Stickers"),
+                        sticker_type="regular",
+                    )
+                elif need_tg_emoji:
+                    tg_uploader = emoji_uploader.EmojiUploader(
+                        context.bot,
+                        user_id=user.id,
+                        set_name=emoji_uploader.generate_set_name(base_name, bot_username),
+                        title=emoji_uploader.build_title(raw_title, tag=" Emoji"),
+                        sticker_type="custom_emoji",
+                    )
+
+                wa_files = []
+                processed_ok = 0
+                tg_limit_noted = False
+                canvas_size = (
+                    100
+                    if (need_tg_emoji and not need_wa and not need_tg_sticker and anim_mode == "static")
+                    else 512
+                )
+
+                await progress.update(f"⚙️ 開始處理 {total} 個 LINE 項目…", force=True)
+
+                for idx, item in enumerate(items, start=1):
+                    if (
+                        not need_wa
+                        and tg_uploader is not None
+                        and tg_uploader.count >= tg_uploader.max_items
+                    ):
+                        if not tg_limit_noted:
+                            notices.append(
+                                f"ℹ️ Telegram 單套上限為 {tg_uploader.max_items} 張，其餘項目已略過。"
+                            )
+                            tg_limit_noted = True
+                        break
+
+                    if idx == 1 or idx % 4 == 0 or idx == total:
+                        await progress.update(
+                            f"⏳ 處理中 {idx}/{total}…\n"
+                            f"{progress_bar(idx - 1, total)}\n"
+                            f"✅ 成功 {processed_ok}｜❌ 失敗 {len(failures)}"
+                        )
+
+                    raw_path = job_dir / f"raw_{idx:03d}.png"
+                    clean_png = job_dir / f"clean_{idx:03d}.png"
+                    tg_out_path: Path | None = None
+
+                    try:
+                        await asyncio.to_thread(
+                            line_scraper.download_line_asset, item["urls"], raw_path
+                        )
+                        is_anim = await asyncio.to_thread(_is_animated_pillow, raw_path)
+
+                        cur_tg_uploader = tg_uploader
+                        if tg_uploader is not None and tg_uploader.count >= tg_uploader.max_items:
+                            if not tg_limit_noted:
+                                notices.append(
+                                    f"ℹ️ Telegram 單套上限為 {tg_uploader.max_items} 張，其餘項目僅加入 WhatsApp。"
+                                )
+                                tg_limit_noted = True
+                            cur_tg_uploader = None
+
+                        if is_anim:
+                            item_ok = False
+                            if cur_tg_uploader is not None:
+                                tg_out_path = job_dir / f"tg_{idx:03d}.webm"
+                                if need_tg_emoji:
+                                    conv = await asyncio.to_thread(
+                                        converter.convert_webm, raw_path, tg_out_path
+                                    )
+                                else:
+                                    conv = await asyncio.to_thread(
+                                        converter.convert_video_to_tg_sticker,
+                                        raw_path,
+                                        tg_out_path,
+                                    )
+                                if not conv.ok:
+                                    raise converter.ConversionError("；".join(conv.issues))
+                                await cur_tg_uploader.add(conv, None)
+                                tg_out_path.unlink(missing_ok=True)
+                                item_ok = True
+
+                            if need_wa and wa_converter is not None:
+                                wa_dst = job_dir / f"wa_{idx:03d}.webp"
+                                wa_item = await asyncio.to_thread(
+                                    wa_converter.convert_video_to_wa_webp, raw_path, wa_dst
+                                )
+                                wa_files.append(wa_item)
+                                item_ok = True
+
+                            if item_ok:
+                                processed_ok += 1
+                        else:
+                            await asyncio.to_thread(
+                                _fit_transparent_png, raw_path, clean_png, canvas_size
+                            )
+                            if await _emit_clean_png_to_targets(
+                                clean_png,
+                                f"{idx:03d}",
+                                anim_mode,
+                                need_tg_emoji,
+                                cur_tg_uploader,
+                                need_wa,
+                                wa_converter,
+                                wa_files,
+                                job_dir,
+                            ):
+                                processed_ok += 1
+                    except Exception as e:
+                        logger.warning("LINE 第 %d 個項目處理失敗：%s", idx, e)
+                        failures.append(f"第 {idx} 個：{e}")
+                    finally:
+                        raw_path.unlink(missing_ok=True)
+                        clean_png.unlink(missing_ok=True)
+                        if tg_out_path is not None:
+                            tg_out_path.unlink(missing_ok=True)
+                        gc.collect()
+
+                wa_packs = []
+                wa_notes: list[str] = []
+                if need_wa and wa_converter is not None and wa_files:
+                    await progress.update("📦 打包緊 WhatsApp (.wastickers) 檔案…", force=True)
+                    wa_packs = await asyncio.to_thread(
+                        wa_converter.build_wastickers_packs,
+                        wa_files,
+                        out_dir,
+                        raw_title,
+                        "LINE",
+                        None,
+                        True,
+                    )
+                    chat_id = update.effective_chat.id
+                    for pack in wa_packs:
+                        kind_tag = "動態" if pack.is_animated else "靜態"
+                        cap = [
+                            f"💚 {pack.title}（{kind_tag}・{pack.sticker_count} 張）",
+                            "💡 用「Sticker Maker」或支援 .wastickers 嘅 App 開啟即可匯入 WhatsApp！",
+                        ]
+                        if pack.notes:
+                            wa_notes.extend(pack.notes)
+                            cap.append("ℹ️ " + "；".join(pack.notes))
+                        with pack.path.open("rb") as fh:
+                            await context.bot.send_document(
+                                chat_id=chat_id,
+                                document=fh,
+                                filename=pack.path.name,
+                                caption="\n".join(cap),
+                                read_timeout=60,
+                                write_timeout=60,
+                            )
+                        pack.path.unlink(missing_ok=True)
+                        gc.collect()
+
+                lines = ["🎉 <b>LINE 貼圖轉換完成！</b>", ""]
+                if tg_uploader is not None:
+                    if tg_uploader.created:
+                        label = "Custom Emoji" if need_tg_emoji else "TG Sticker Pack"
+                        lines.append(
+                            f'✨ <b>{label}：</b><a href="{tg_uploader.link}">{tg_uploader.link}</a>（{tg_uploader.count} 張）'
+                        )
+                    else:
+                        lines.append("❌ Telegram 套件建立失敗（無成功項目）。")
+
+                if need_wa:
+                    if wa_packs:
+                        lines.append(
+                            f"💚 <b>WhatsApp (.wastickers)：</b>已發送 {len(wa_packs)} 個套件（共 {len(wa_files)} 張貼圖）"
+                        )
+                    else:
+                        lines.append("❌ WhatsApp 套件生成失敗（無成功項目）。")
+
+                if notices:
+                    lines.append("")
+                    lines.extend(html.escape(n) for n in dict.fromkeys(notices))
+                if wa_notes:
+                    lines.append("ℹ️ " + html.escape("；".join(dict.fromkeys(wa_notes))))
+                if failures:
+                    shown = "\n".join(f"• {html.escape(f)}" for f in failures[:8])
+                    more = f"\n…仲有 {len(failures) - 8} 個" if len(failures) > 8 else ""
+                    lines.append(f"\n<b>失敗詳情：</b>\n{shown}{more}")
+
+                progress.header = ""
+                await progress.update("\n".join(lines), force=True)
+    except Exception:
+        logger.exception("LINE 轉換流程出錯")
+        progress.header = ""
+        await progress.update("⚠️ 處理 LINE 貼圖途中發生未預期錯誤，請稍後再試。", force=True)
+    finally:
+        SESSIONS.delete(sess.session_id)
+        context.user_data["busy"] = False
+        gc.collect()
+
+
+# ---------------------------------------------------------------------------
 # CallbackQuery Handler（處理 InlineKeyboard 點擊）
 # ---------------------------------------------------------------------------
+def _line_next_prompt_after_items(
+    sess: UserSession, prefix_note: str = ""
+) -> tuple[str, InlineKeyboardMarkup]:
+    """根據已選取嘅 LINE 貼圖係靜態定動態，決定顯示動畫選項或直接揀輸出目標。"""
+    data = sess.data
+    sid = sess.session_id
+    summary = build_line_summary_html(data)
+    items_count = len(data.get("items", []))
+    back_sel = f"ln:{sid}:back_sel" if items_count > 1 else None
+
+    if data.get("has_animation"):
+        return (
+            f"{summary}{prefix_note}\n\n"
+            "<b>偵測到動態 LINE 貼圖（APNG），請選擇輸出目標：</b>",
+            build_output_keyboard("ln", sid, back_cb=back_sel),
+        )
+    return (
+        f"{summary}{prefix_note}\n\n"
+        "<b>靜態 LINE 貼圖已準備好（無需去背），請選擇動態效果：</b>",
+        build_anim_keyboard("ln", sid, back_cb=back_sel),
+    )
+
+
 def _threads_next_prompt_after_items(
     sess: UserSession, prefix_note: str = ""
 ) -> tuple[str, InlineKeyboardMarkup]:
@@ -2573,6 +3077,95 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await run_upload_conversion(update, context, query.message, sess, target)
             return
 
+    # --- Feature F: LINE 貼圖／表情貼互動 ---
+    if prefix == "ln" and sess.kind == "line":
+        step = parts[2]
+        summary = build_line_summary_html(sess.data)
+        items_count = len(sess.data.get("items", []))
+        back_sel = f"ln:{sid}:back_sel" if items_count > 1 else None
+        has_anim = bool(sess.data.get("has_animation", False))
+
+        if step == "sel" and len(parts) >= 4:
+            choice = parts[3]
+            if choice == "pick":
+                if context.user_data.get("busy"):
+                    await query.answer("⏳ 你仲有任務處理緊，請稍候。", show_alert=True)
+                    return
+                await query.answer()
+                await send_line_contact_sheets(update, context, query.message, sess)
+                return
+            if choice == "all":
+                await query.answer()
+                sess.data["awaiting_selection"] = False
+                msg_text, markup = _line_next_prompt_after_items(
+                    sess, f"\n\n✅ <b>已選擇全部 {items_count} 個項目！</b>"
+                )
+                await query.message.edit_text(
+                    msg_text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=markup,
+                )
+                return
+
+        if step == "back_sel":
+            await query.answer()
+            sess.data["awaiting_selection"] = False
+            await query.message.edit_text(
+                f"{summary}\n\n"
+                f"👇 <b>共有 {items_count} 個項目，你想全部轉定自選編號？</b>",
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=build_select_choice_keyboard("ln", sid, items_count),
+            )
+            return
+
+        if step == "anim" and len(parts) >= 4:
+            anim_mode = parts[3]
+            await query.answer()
+            sess.data["awaiting_selection"] = False
+            sess.data["anim_mode"] = anim_mode
+            await query.message.edit_text(
+                f"{summary}\n"
+                f"<b>已選動態效果：</b>{ANIM_MODE_LABELS.get(anim_mode, anim_mode)}\n\n"
+                "<b>最後一步：請選擇輸出目標</b>",
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=build_output_keyboard(
+                    "ln", sid, back_cb=f"ln:{sid}:back_anim"
+                ),
+            )
+            return
+
+        if step == "back_anim":
+            await query.answer()
+            sess.data["awaiting_selection"] = False
+            if has_anim:
+                await query.message.edit_text(
+                    f"{summary}\n\n<b>請選擇輸出目標：</b>",
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=build_output_keyboard("ln", sid, back_cb=back_sel),
+                )
+            else:
+                await query.message.edit_text(
+                    f"{summary}\n\n<b>請選擇動態效果：</b>",
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=build_anim_keyboard("ln", sid, back_cb=back_sel),
+                )
+            return
+
+        if step == "out" and len(parts) >= 4:
+            target = parts[3]
+            if context.user_data.get("busy"):
+                await query.answer("⏳ 你仲有任務處理緊，請稍候。", show_alert=True)
+                return
+            sess.data["awaiting_selection"] = False
+            await query.answer()
+            await run_line_conversion(update, context, query.message, sess, target)
+            return
+
     await query.answer("無效嘅操作。", show_alert=True)
 
 
@@ -2589,6 +3182,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "   → 自動偵測 5×8 等多格合集並逐格去背切割，仲可加「郁吓郁吓」動態效果！\n\n"
         "3️⃣ 貼上任何公開 Threads 帖文連結（threads.net / threads.com）\n"
         "   → 自動抓取主帖＋樓主自回串媒體，一鍵整成 TG Sticker / Custom Emoji / WhatsApp！\n\n"
+        "4️⃣ 貼上 LINE 貼圖／表情貼連結（line.me/S/sticker/... 或 store.line.me/...）\n"
+        "   → 自動抓取透明原圖或動態 APNG，支援靜態加動畫、TG 與 WhatsApp！\n\n"
         "🔢 超過 1 張時可揀「出編號預覽圖自選」，直接回覆編號（如 1-29）精准篩選！\n\n"
         "輸入 /help 睇詳細說明。"
     )
@@ -2608,10 +3203,13 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "【功能 3：Threads 公開帖文變貼圖】\n"
         "• 貼上 threads.net / threads.com 公開帖文連結（支援樓主自回串與合集圖偵測）\n"
         "• 支援去背（⚡純色極速 / 🪄AI API / 🖼️原圖）同自動動態效果\n\n"
-        "【功能 4：編號預覽圖精准自選】\n"
-        "• 任何多於 1 張嘅來源（TG 套件 / Threads / 切割合集）都支援「🔢 出編號預覽圖自選」\n"
+        "【功能 4：LINE 貼圖／表情貼直轉】\n"
+        "• 貼上 line.me/S/sticker/...、line.me/S/emoji/?id=... 或 store.line.me 連結\n"
+        "• 透明 PNG 自動跳過去背，動態 APNG 直轉 VP9/WebP，靜態亦可加動態效果！\n\n"
+        "【功能 5：編號預覽圖精准自選】\n"
+        "• 任何多於 1 張嘅來源（TG 套件 / Threads / LINE / 切割合集）都支援「🔢 出編號預覽圖自選」\n"
         "• 回覆如 1-29 或 1-15, 18, 20-29（回覆 all 全選 / cancel 取消）\n\n"
-        "支援格式：🎬 影片 .webm/.mp4｜✨ 向量 .tgs｜🖼 靜態圖片"
+        "支援格式：🎬 影片 .webm/.mp4｜✨ 向量 .tgs｜🖼 靜態／動態 PNG"
     )
 
 
@@ -2726,6 +3324,8 @@ async def _handle_selection_reply(
             total = len(sess.data.get("items") or [])
     elif sess.kind == "upload":
         total = len(sess.data.get("boxes") or [])
+    elif sess.kind == "line":
+        total = len(sess.data.get("items") or [])
     else:
         total = 0
 
@@ -2829,6 +3429,26 @@ async def _handle_selection_reply(
         )
         return
 
+    if sess.kind == "line":
+        old_items = sess.data.get("items") or []
+        new_items = [old_items[i - 1] for i in indices]
+        sess.data["items"] = new_items
+        del old_items
+        sess.data["total_count"] = len(new_items)
+        sess.data["has_animation"] = any(it.get("is_animated") for it in new_items)
+        gc.collect()
+        msg_text, markup = _line_next_prompt_after_items(
+            sess,
+            f"\n<b>已選編號：</b><code>{html.escape(idx_summary)}</code>（共 {chosen_count}/{total} 個）",
+        )
+        await message.reply_text(
+            msg_text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=markup,
+        )
+        return
+
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = update.effective_message.text or ""
@@ -2843,6 +3463,11 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await handle_threads_url(update, context, threads_url)
         return
 
+    line_url = extract_line_url_light(text)
+    if line_url:
+        await handle_line_url(update, context, line_url)
+        return
+
     user = update.effective_user
     pending = SESSIONS.get_pending_selection(user.id if user else 0)
     if pending:
@@ -2854,7 +3479,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "你可以：\n"
         "• 轉發一張 Sticker 或貼上 https://t.me/addstickers/xxx\n"
         "• 直接傳送圖片／合集貼圖給我自動切割及製作動態貼圖\n"
-        "• 貼上公開嘅 Threads 帖文連結（threads.net / threads.com）"
+        "• 貼上公開嘅 Threads 帖文連結（threads.net / threads.com）\n"
+        "• 貼上 LINE 貼圖／表情貼連結（line.me / store.line.me）"
     )
 
 

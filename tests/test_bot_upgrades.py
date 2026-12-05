@@ -1137,7 +1137,7 @@ class TestLazyImportsAndIntegration(unittest.TestCase):
             "import sys, main; "
             "heavy = ['curl_cffi', 'parsel', 'bs4', 'numpy', 'rlottie_python', "
             "'modules.wa_converter', 'modules.threads_scraper', 'modules.bg_remover', "
-            "'modules.sheet_splitter', 'modules.animator', 'modules.selector']; "
+            "'modules.sheet_splitter', 'modules.animator', 'modules.selector', 'modules.line_scraper']; "
             "loaded = [m for m in heavy if m in sys.modules]; "
             "assert not loaded, f'Eagerly imported: {loaded}'; "
             "print('LAZY_OK')"
@@ -1356,6 +1356,152 @@ class TestTelegramWebmDurationSafety(unittest.TestCase):
             em_low = converter.convert_webm(mp4_lowfps, td_path / "em_low.webm")
             self.assertTrue(em_low.ok, em_low.issues)
             self.assertLessEqual(em_low.duration or 99.0, 2.95)
+
+
+class TestLineScraper(unittest.TestCase):
+    def test_url_detection_and_parsing(self) -> None:
+        import main
+        from modules import line_scraper
+
+        cases = [
+            (
+                "送你貼圖 https://line.me/S/sticker/7488/?lang=zh-Hant&utm_source=gnsh_stickerDetail！",
+                ("sticker", "7488"),
+            ),
+            (
+                "https://store.line.me/stickershop/product/123456/zh-Hant?from=share",
+                ("sticker", "123456"),
+            ),
+            (
+                "https://line.me/S/emoji/?id=5ac1bfd5040ab15980c9b435&lang=zh-Hant",
+                ("emoji", "5ac1bfd5040ab15980c9b435"),
+            ),
+            (
+                "https://line.me/S/emoji?lang=ja&id=5ac1bfd5040ab15980c9b435",
+                ("emoji", "5ac1bfd5040ab15980c9b435"),
+            ),
+            (
+                "https://store.line.me/emojishop/product/5ac1bfd5040ab15980c9b435/zh-Hant",
+                ("emoji", "5ac1bfd5040ab15980c9b435"),
+            ),
+        ]
+        for raw_text, expected in cases:
+            extracted_mod = line_scraper.extract_line_url(raw_text)
+            extracted_main = main.extract_line_url_light(raw_text)
+            self.assertIsNotNone(extracted_mod, raw_text)
+            self.assertEqual(extracted_mod, extracted_main)
+            self.assertEqual(line_scraper.parse_line_url(extracted_mod), expected)
+
+        for non_line in (
+            "https://t.me/addstickers/Brown",
+            "https://www.threads.com/@chebbychebs/post/DdJVWGplKaZ",
+            "https://example.com/sticker/123",
+        ):
+            self.assertIsNone(line_scraper.extract_line_url(non_line))
+            self.assertIsNone(main.extract_line_url_light(non_line))
+
+    def test_sticker_meta_and_emoji_parsing(self) -> None:
+        from modules import line_scraper
+
+        # 1) POPUP pack (hasAnimation may be False while stickerResourceType == POPUP)
+        popup_meta = {
+            "title": {"en": "Jungle Brown", "zh_TW": "叢林版熊大"},
+            "hasAnimation": False,
+            "stickerResourceType": "POPUP",
+            "stickers": [{"id": 13937750}, {"id": 13937751}],
+        }
+        popup_res = line_scraper.build_sticker_items_from_meta("7488", popup_meta)
+        self.assertEqual(popup_res.title, "叢林版熊大")
+        self.assertTrue(popup_res.has_animation)
+        self.assertEqual(popup_res.resource_type, "POPUP")
+        self.assertEqual(popup_res.total_count, 2)
+        self.assertTrue(popup_res.items[0].urls[0].endswith("/13937750/iPhone/sticker_popup.png"))
+        self.assertEqual(
+            popup_res.items[0].preview_url,
+            "https://stickershop.line-scdn.net/stickershop/v1/sticker/13937750/iPhone/sticker@2x.png",
+        )
+
+        # 2) ANIMATION pack (prefer zh_Hant / zh_TW over zh_Hans / en)
+        anim_meta = {
+            "title": {"en": "Mermaid", "zh_Hans": "小美人鱼", "zh_Hant": "小美人魚（繁體）"},
+            "hasAnimation": True,
+            "stickerResourceType": "ANIMATION",
+            "stickers": [{"id": 99001}],
+        }
+        anim_res = line_scraper.build_sticker_items_from_meta("6437", anim_meta)
+        self.assertEqual(anim_res.title, "小美人魚（繁體）")
+        self.assertTrue(anim_res.has_animation)
+        self.assertIn("iPhone/sticker_animation@2x.png", anim_res.items[0].urls[0])
+
+        # 3) STATIC pack
+        static_meta = {
+            "title": {"ja": "スタンプ", "en": "Static Pack"},
+            "hasAnimation": False,
+            "stickerResourceType": "STATIC",
+            "stickers": [{"id": 88001}],
+        }
+        static_res = line_scraper.build_sticker_items_from_meta("1001", static_meta)
+        self.assertEqual(static_res.title, "Static Pack")
+        self.assertFalse(static_res.has_animation)
+        self.assertIn("iPhone/sticker@2x.png", static_res.items[0].urls[0])
+
+        # 4) Emoji store HTML + animated/static sticon URL building
+        hex_id = "5ac1bfd5040ab15980c9b435"
+        sample_html = f"""
+        <html><head>
+          <meta property="og:title" content="Face Body &amp; Emotion – LINE表情貼 | LINE STORE" />
+        </head><body>
+          <img src="https://stickershop.line-scdn.net/sticonshop/v1/product/{hex_id}/iPhone/main.png" />
+          <span style="background-image:url(https://stickershop.line-scdn.net/sticonshop/v1/sticon/{hex_id}/iPhone/001_animation.png)"></span>
+          <span style="background-image:url(https://stickershop.line-scdn.net/sticonshop/v1/sticon/{hex_id}/iPhone/002.png)"></span>
+          <span style="background-image:url(https://stickershop.line-scdn.net/sticonshop/v1/sticon/{hex_id}/iPhone/001.png)"></span>
+        </body></html>
+        """
+        em_title, em_ids, em_anim = line_scraper.parse_emoji_store_html(hex_id, sample_html)
+        self.assertEqual(em_title, "Face Body & Emotion")
+        self.assertEqual(em_ids, ["001", "002"])
+        self.assertTrue(em_anim)
+        em_res = line_scraper.build_emoji_items(hex_id, em_ids, title=em_title, is_animated=em_anim)
+        self.assertEqual(em_res.total_count, 2)
+        self.assertTrue(em_res.items[0].urls[0].endswith("/iPhone/001_animation.png"))
+        self.assertTrue(em_res.items[0].preview_url.endswith("/iPhone/001.png"))
+
+    def test_apng_conversion_to_tg_webm_and_wa(self) -> None:
+        import converter
+        import main
+        from modules import wa_converter
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            apng_path = td_path / "line_anim.png"
+            frames = [
+                Image.new("RGBA", (180, 180), ((i * 6) % 240, 120, 220, 255))
+                for i in range(36)
+            ]
+            frames[0].save(
+                apng_path,
+                format="PNG",
+                save_all=True,
+                append_images=frames[1:],
+                duration=100,
+                loop=0,
+            )
+            for f in frames:
+                f.close()
+
+            self.assertTrue(main._is_animated_pillow(apng_path))
+            em_res = converter.convert_webm(apng_path, td_path / "line_emoji.webm")
+            st_res = converter.convert_video_to_tg_sticker(apng_path, td_path / "line_sticker.webm")
+            wa_res = wa_converter.convert_video_to_wa_webp(apng_path, td_path / "line_wa.webp")
+
+            self.assertTrue(em_res.ok, em_res.issues)
+            self.assertTrue(st_res.ok, st_res.issues)
+            self.assertLessEqual(em_res.duration or 99.0, 2.95)
+            self.assertLessEqual(st_res.duration or 99.0, 2.95)
+            self.assertLessEqual(em_res.size_bytes, converter.MAX_FILE_BYTES)
+            self.assertLessEqual(st_res.size_bytes, converter.STICKER_VIDEO_MAX_BYTES)
+            self.assertTrue(wa_res.is_animated)
+            self.assertLessEqual(wa_res.size_bytes, wa_converter.WA_ANIMATED_MAX_BYTES)
 
 
 if __name__ == "__main__":
