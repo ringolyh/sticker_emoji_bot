@@ -721,12 +721,180 @@ class TestThreadsScraper(unittest.TestCase):
             self.assertIn("login_wall", joined)
 
 
+class TestSheetSplitter(unittest.TestCase):
+    def test_synthetic_5x8_40_grid_with_floating_dots_and_interior_white(self) -> None:
+        from modules import sheet_splitter
+
+        cols, rows = 5, 8
+        cell_w, cell_h = 130, 140
+        gap_x, gap_y = 30, 34
+        margin = 40
+        width = margin * 2 + cols * cell_w + (cols - 1) * gap_x
+        height = margin * 2 + rows * cell_h + (rows - 1) * gap_y
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            sheet_path = td_path / "sheet_5x8.jpg"
+            out_dir = td_path / "sliced"
+
+            img = Image.new("RGB", (width, height), (255, 255, 255))
+            draw = ImageDraw.Draw(img)
+            for r in range(rows):
+                for c in range(cols):
+                    cx = margin + c * (cell_w + gap_x)
+                    cy = margin + r * (cell_h + gap_y)
+                    # Detached floating dots above the head (separated by 8px white gap)
+                    color = (
+                        35 + (c * 40) % 180,
+                        45 + (r * 25) % 160,
+                        180 - (c * 25) % 120,
+                    )
+                    draw.rectangle((cx + 42, cy + 2, cx + 50, cy + 10), fill=color)
+                    draw.rectangle((cx + 76, cy + 2, cx + 84, cy + 10), fill=color)
+                    # Character body with enclosed white interior
+                    draw.ellipse((cx + 15, cy + 20, cx + 115, cy + 128), fill=color)
+                    draw.ellipse((cx + 40, cy + 48, cx + 90, cy + 100), fill=(255, 255, 255))
+
+            img.save(sheet_path, "JPEG", quality=90)
+            img.close()
+
+            det = sheet_splitter.detect_sprite_sheet(sheet_path)
+            self.assertTrue(det.is_grid)
+            self.assertEqual(det.rows, 8)
+            self.assertEqual(det.cols, 5)
+            self.assertEqual(len(det.boxes), 40)
+
+            sliced = sheet_splitter.slice_sheet_to_dir(
+                sheet_path, out_dir, detection=det, canvas_size=512
+            )
+            self.assertEqual(len(sliced), 40)
+
+            for p in sliced:
+                self.assertTrue(p.exists())
+                with Image.open(p) as im:
+                    self.assertEqual(im.size, (512, 512))
+                    rgba = im.convert("RGBA")
+                    # Outer corners must be transparent
+                    for kx, ky in ((0, 0), (511, 0), (0, 511), (511, 511)):
+                        self.assertEqual(rgba.getpixel((kx, ky))[3], 0)
+                    # Enclosed white interior must stay opaque & white
+                    cr, cg, cb, ca = rgba.getpixel((256, 280))
+                    self.assertEqual(ca, 255)
+                    self.assertGreater(cr, 225)
+                    self.assertGreater(cg, 225)
+                    self.assertGreater(cb, 225)
+                    # Detached floating dots above head must stay inside sliced cell
+                    bbox = rgba.getbbox()
+                    self.assertIsNotNone(bbox)
+                    top_strip = rgba.crop((bbox[0], bbox[1], bbox[2], bbox[1] + 24))
+                    self.assertIsNotNone(top_strip.getbbox())
+                    top_strip.close()
+                    rgba.close()
+
+    def test_dark_2x2_grid_and_single_image(self) -> None:
+        from modules import sheet_splitter
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            dark_path = td_path / "dark_2x2.png"
+            im = Image.new("RGB", (360, 360), (0, 0, 0))
+            draw = ImageDraw.Draw(im)
+            for r in range(2):
+                for c in range(2):
+                    x0 = 30 + c * 170
+                    y0 = 30 + r * 170
+                    draw.ellipse((x0, y0, x0 + 120, y0 + 120), fill=(250, 210, 60))
+            im.save(dark_path, "PNG")
+            im.close()
+
+            det = sheet_splitter.detect_sprite_sheet(dark_path)
+            self.assertTrue(det.is_grid)
+            self.assertEqual(len(det.boxes), 4)
+
+            single_path = td_path / "single.png"
+            im2 = Image.new("RGB", (300, 300), (255, 255, 255))
+            ImageDraw.Draw(im2).ellipse((50, 50, 250, 250), fill=(40, 140, 220))
+            im2.save(single_path, "PNG")
+            im2.close()
+
+            det_single = sheet_splitter.detect_sprite_sheet(single_path)
+            self.assertFalse(det_single.is_grid)
+            self.assertEqual(len(det_single.boxes), 1)
+
+
+class TestAnimator(unittest.TestCase):
+    def _make_character_png(self, path: Path) -> Path:
+        im = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(im)
+        draw.ellipse((24, 24, 232, 232), fill=(245, 95, 115, 255))
+        draw.ellipse((78, 84, 114, 120), fill=(255, 255, 255, 255))
+        draw.ellipse((142, 84, 178, 120), fill=(255, 255, 255, 255))
+        im.save(path, "PNG")
+        im.close()
+        return path
+
+    def test_animate_modes_tg_emoji_sticker_and_wa(self) -> None:
+        import converter
+        from modules import animator
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            src_png = self._make_character_png(td_path / "char.png")
+
+            for mode in ("wiggle", "bounce", "pulse"):
+                emoji_webm = td_path / f"emoji_{mode}.webm"
+                res = animator.animate_to_tg_emoji(src_png, emoji_webm, mode=mode)
+                self.assertTrue(res.ok, f"Issues for {mode}: {res.issues}")
+                self.assertEqual((res.width, res.height), (100, 100))
+                self.assertLessEqual(res.size_bytes, 64 * 1024)
+                self.assertIsNotNone(res.duration)
+                self.assertGreaterEqual(res.duration, 0.85)
+                self.assertLessEqual(res.duration, 1.15)
+                info = converter.probe_video(emoji_webm)
+                self.assertEqual(info["codec"], "vp9")
+                self.assertFalse(info["has_audio"])
+
+                # Decode first frame using libvpx-vp9 to verify alpha channel survived
+                frame0 = td_path / f"f0_{mode}.png"
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error",
+                        "-c:v", "libvpx-vp9", "-i", str(emoji_webm),
+                        "-vframes", "1", str(frame0),
+                    ],
+                    check=True,
+                )
+                with Image.open(frame0) as f_im:
+                    rgba = f_im.convert("RGBA")
+                    self.assertEqual(rgba.getpixel((0, 0))[3], 0)
+                    self.assertGreater(rgba.getpixel((50, 50))[3], 200)
+                    rgba.close()
+
+            sticker_webm = td_path / "sticker_wiggle.webm"
+            st_res = animator.animate_to_tg_sticker(src_png, sticker_webm, mode="wiggle")
+            self.assertTrue(st_res.ok)
+            self.assertEqual((st_res.width, st_res.height), (512, 512))
+            self.assertLessEqual(st_res.size_bytes, 256 * 1024)
+            self.assertFalse(converter.probe_video(sticker_webm)["has_audio"])
+
+            wa_webp = td_path / "wa_bounce.webp"
+            wa_res = animator.animate_to_wa_webp(src_png, wa_webp, mode="bounce")
+            self.assertTrue(wa_res.is_animated)
+            self.assertLessEqual(wa_res.size_bytes, 500 * 1024)
+            with Image.open(wa_webp) as w_im:
+                self.assertEqual(w_im.size, (512, 512))
+                self.assertTrue(getattr(w_im, "is_animated", False))
+                self.assertEqual(getattr(w_im, "n_frames", 0), 14)
+                self.assertEqual(w_im.convert("RGBA").getpixel((0, 0))[3], 0)
+
+
 class TestLazyImportsAndIntegration(unittest.TestCase):
     def test_main_does_not_eagerly_import_heavy_modules(self) -> None:
         code = (
             "import sys, main; "
             "heavy = ['curl_cffi', 'parsel', 'bs4', 'numpy', 'rlottie_python', "
-            "'modules.wa_converter', 'modules.threads_scraper', 'modules.bg_remover']; "
+            "'modules.wa_converter', 'modules.threads_scraper', 'modules.bg_remover', "
+            "'modules.sheet_splitter', 'modules.animator']; "
             "loaded = [m for m in heavy if m in sys.modules]; "
             "assert not loaded, f'Eagerly imported: {loaded}'; "
             "print('LAZY_OK')"

@@ -112,6 +112,18 @@ BG_MODE_LABELS = {
     "none": "🖼️ 原圖不去背",
 }
 
+ANIM_MODE_LABELS = {
+    "static": "🖼️ 靜態原圖 (Static)",
+    "wiggle": "💃 搖擺郁動 (Wiggle)",
+    "bounce": "🦘 Q彈跳動 (Bounce)",
+    "pulse": "💓 心跳放大 (Pulse)",
+}
+
+SPLIT_MODE_LABELS = {
+    "yes": "✂️ 自動切割多張",
+    "no": "🖼️ 當單張圖處理",
+}
+
 OUT_TARGET_LABELS = {
     "tg_sticker": "🎨 TG Sticker Pack",
     "tg_emoji": "✨ TG Custom Emoji",
@@ -131,7 +143,7 @@ MAX_SESSIONS = 200
 class UserSession:
     session_id: str
     user_id: int
-    kind: str                       # "tg_pack" | "threads"
+    kind: str                       # "tg_pack" | "threads" | "upload"
     created_at: float = field(default_factory=time.monotonic)
     data: dict[str, Any] = field(default_factory=dict)
 
@@ -240,23 +252,55 @@ def build_tg_target_keyboard(session_id: str) -> InlineKeyboardMarkup:
     ])
 
 
-def build_threads_bg_keyboard(session_id: str) -> InlineKeyboardMarkup:
+def build_split_keyboard(
+    prefix: str, session_id: str, is_threads: bool = False
+) -> InlineKeyboardMarkup:
+    yes_label = "✂️ 自動切割成多張" if is_threads else "✂️ 自動切割合集圖 (變多張)"
+    no_label = "🖼️ 保留單張" if is_threads else "🖼️ 當單張圖處理"
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("⚡ 純色極速去背 (預設)", callback_data=f"th:{session_id}:bg:local")],
-        [InlineKeyboardButton("🪄 AI 精準去背 (API)", callback_data=f"th:{session_id}:bg:api")],
-        [InlineKeyboardButton("🖼️ 原圖不去背", callback_data=f"th:{session_id}:bg:none")],
+        [InlineKeyboardButton(yes_label, callback_data=f"{prefix}:{session_id}:split:yes")],
+        [InlineKeyboardButton(no_label, callback_data=f"{prefix}:{session_id}:split:no")],
     ])
 
 
-def build_threads_output_keyboard(session_id: str, has_images: bool = True) -> InlineKeyboardMarkup:
+def build_bg_keyboard(
+    prefix: str, session_id: str, back_cb: str | None = None
+) -> InlineKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton("🎨 整成 TG Sticker Pack", callback_data=f"th:{session_id}:out:tg_sticker")],
-        [InlineKeyboardButton("✨ 整成 TG Custom Emoji", callback_data=f"th:{session_id}:out:tg_emoji")],
-        [InlineKeyboardButton("💚 整成 WhatsApp (.wastickers)", callback_data=f"th:{session_id}:out:wa")],
-        [InlineKeyboardButton("📦 TG + WhatsApp 全部要", callback_data=f"th:{session_id}:out:all")],
+        [InlineKeyboardButton("⚡ 純色極速去背 (預設)", callback_data=f"{prefix}:{session_id}:bg:local")],
+        [InlineKeyboardButton("🪄 AI 精準去背 (API)", callback_data=f"{prefix}:{session_id}:bg:api")],
+        [InlineKeyboardButton("🖼️ 原圖不去背", callback_data=f"{prefix}:{session_id}:bg:none")],
     ]
-    if has_images:
-        rows.append([InlineKeyboardButton("⬅️ 返回重選去背模式", callback_data=f"th:{session_id}:back")])
+    if back_cb:
+        rows.append([InlineKeyboardButton("⬅️ 返回上一步", callback_data=back_cb)])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_anim_keyboard(
+    prefix: str, session_id: str, back_cb: str | None = None
+) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton("🖼️ 靜態原圖 (Static)", callback_data=f"{prefix}:{session_id}:anim:static")],
+        [InlineKeyboardButton("💃 搖擺郁動 (Wiggle)", callback_data=f"{prefix}:{session_id}:anim:wiggle")],
+        [InlineKeyboardButton("🦘 Q彈跳動 (Bounce)", callback_data=f"{prefix}:{session_id}:anim:bounce")],
+        [InlineKeyboardButton("💓 心跳放大 (Pulse)", callback_data=f"{prefix}:{session_id}:anim:pulse")],
+    ]
+    if back_cb:
+        rows.append([InlineKeyboardButton("⬅️ 返回上一步", callback_data=back_cb)])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_output_keyboard(
+    prefix: str, session_id: str, back_cb: str | None = None
+) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton("🎨 整成 TG Sticker Pack", callback_data=f"{prefix}:{session_id}:out:tg_sticker")],
+        [InlineKeyboardButton("✨ 整成 TG Custom Emoji", callback_data=f"{prefix}:{session_id}:out:tg_emoji")],
+        [InlineKeyboardButton("💚 整成 WhatsApp (.wastickers)", callback_data=f"{prefix}:{session_id}:out:wa")],
+        [InlineKeyboardButton("📦 TG + WhatsApp 全部要", callback_data=f"{prefix}:{session_id}:out:all")],
+    ]
+    if back_cb:
+        rows.append([InlineKeyboardButton("⬅️ 返回上一步", callback_data=back_cb)])
     return InlineKeyboardMarkup(rows)
 
 
@@ -280,12 +324,33 @@ def build_threads_summary_html(data: dict[str, Any]) -> str:
         if reply_cnt > 0
         else f"主帖 {main_cnt} 個"
     )
+    grid_line = ""
+    if data.get("has_grid"):
+        grid_line = f"\n<b>格線偵測：</b>✂️ 疑似合集圖（約 {data.get('grid_hint_count', 0)} 格）"
     return (
         "🧵 <b>Threads 公開帖文媒體</b>\n\n"
         f"<b>作者：</b><code>@{op}</code>\n"
         f"<b>搵到媒體：</b>共 {total} 個（{media_desc}）\n"
-        f"<b>來源分佈：</b>{chain_line}"
+        f"<b>來源分佈：</b>{chain_line}{grid_line}"
     )
+
+
+def build_upload_summary_html(data: dict[str, Any]) -> str:
+    w = data.get("width", 0)
+    h = data.get("height", 0)
+    lines = [
+        "🖼 <b>收到靜態圖片</b>",
+        "",
+        f"<b>尺寸：</b>{w} × {h} px",
+    ]
+    if data.get("is_grid"):
+        lines.append(
+            f"<b>合集偵測：</b>🔍 偵測到約 <b>{data.get('detected_count', 0)}</b> 格"
+            f"（{data.get('rows', 0)} 列 × {data.get('cols', 0)} 欄）"
+        )
+    else:
+        lines.append("<b>合集偵測：</b>單張圖片（如有多格亦可嘗試自動切割）")
+    return "\n".join(lines)
 
 
 class ProgressMessage:
@@ -637,7 +702,7 @@ async def convert_tg_pack_to_whatsapp(
 async def handle_threads_url(
     update: Update, context: ContextTypes.DEFAULT_TYPE, url: str
 ) -> None:
-    """擷取 Threads 公開帖文媒體並顯示 Step 1（去背模式）或 Step 2（輸出目標）。"""
+    """擷取 Threads 公開帖文媒體、檢查合集圖，並引導用戶完成設定流程。"""
     message = update.effective_message
     user = update.effective_user
     status = await message.reply_text("🔍 讀取緊 Threads 公開帖文媒體，請稍候…")
@@ -665,6 +730,37 @@ async def handle_threads_url(
         )
         return
 
+    # 若帖文包含圖片，串流檢查前 3 張高解像度圖片係咪多格合集圖（隨查隨刪）
+    has_grid = False
+    grid_hint_count = 0
+    if result.image_count > 0:
+        from modules import sheet_splitter
+
+        image_urls = [it.url for it in result.items if it.media_type == "image"][:3]
+        try:
+            with tempfile.TemporaryDirectory(prefix="th_probe_") as probe_dir:
+                probe_root = Path(probe_dir)
+                for p_idx, img_url in enumerate(image_urls, start=1):
+                    probe_path = probe_root / f"probe_{p_idx}.img"
+                    try:
+                        await asyncio.to_thread(
+                            threads_scraper.download_media_to_path, img_url, probe_path
+                        )
+                        det = await asyncio.to_thread(
+                            sheet_splitter.detect_sprite_sheet, probe_path
+                        )
+                        if max(det.width, det.height) >= 400 and det.is_grid:
+                            has_grid = True
+                            grid_hint_count = max(grid_hint_count, len(det.boxes))
+                            break
+                    except Exception as e:
+                        logger.debug("略過 Threads 合集預檢第 %d 張：%s", p_idx, e)
+                    finally:
+                        probe_path.unlink(missing_ok=True)
+                        gc.collect()
+        except Exception as e:
+            logger.debug("Threads 合集預檢出錯：%s", e)
+
     session_data = {
         "url": result.url,
         "shortcode": result.shortcode,
@@ -674,7 +770,11 @@ async def handle_threads_url(
         "video_count": result.video_count,
         "main_post_count": result.main_post_count,
         "self_reply_count": result.self_reply_count,
+        "has_grid": has_grid,
+        "grid_hint_count": grid_hint_count,
+        "split_sheets": False,
         "bg_mode": "local" if result.image_count > 0 else "none",
+        "anim_mode": "static",
         # 只存輕量 dict，唔保留任何 HTML / 原始 JSON
         "items": [
             {
@@ -692,22 +792,31 @@ async def handle_threads_url(
     )
     summary = build_threads_summary_html(session_data)
 
-    if result.image_count > 0:
+    if result.image_count > 0 and has_grid:
         await status.edit_text(
             f"{summary}\n\n"
-            "<b>步驟 1 / 2：請選擇圖片去背模式</b>\n"
+            f"🔍 <b>偵測到高解像度合集圖（約 {grid_hint_count} 格）！</b>\n"
+            "<b>步驟 1：係咪要自動切割合集圖？</b>",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=build_split_keyboard("th", sess.session_id, is_threads=True),
+        )
+    elif result.image_count > 0:
+        await status.edit_text(
+            f"{summary}\n\n"
+            "<b>步驟 1 / 3：請選擇圖片去背模式</b>\n"
             "（透明 PNG 會自動跳過去背；影片會直接轉檔）",
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
-            reply_markup=build_threads_bg_keyboard(sess.session_id),
+            reply_markup=build_bg_keyboard("th", sess.session_id),
         )
     else:
         await status.edit_text(
             f"{summary}\n\n"
-            "<b>步驟 2 / 2：帖文只有影片／動態貼圖，請選擇輸出目標</b>",
+            "<b>帖文只有影片／動態貼圖，請選擇輸出目標：</b>",
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
-            reply_markup=build_threads_output_keyboard(sess.session_id, has_images=False),
+            reply_markup=build_output_keyboard("th", sess.session_id, back_cb=None),
         )
 
 
@@ -719,6 +828,76 @@ def _is_single_frame_gif(path: Path) -> bool:
         return getattr(im, "n_frames", 1) <= 1
 
 
+async def _emit_clean_png_to_targets(
+    clean_png: Path,
+    tag: str,
+    anim_mode: str,
+    need_tg_emoji: bool,
+    tg_uploader: emoji_uploader.EmojiUploader | None,
+    need_wa: bool,
+    wa_converter,
+    wa_files: list,
+    job_dir: Path,
+) -> bool:
+    """將已去背／裁切嘅透明 PNG（靜態或自動動畫）轉檔並上傳／加入 WhatsApp 清單。"""
+    succeeded = False
+    tg_out_path: Path | None = None
+    try:
+        if anim_mode == "static":
+            if tg_uploader is not None:
+                tg_out_path = job_dir / f"tg_{tag}.webp"
+                if need_tg_emoji:
+                    conv = await asyncio.to_thread(converter.convert_webp, clean_png, tg_out_path)
+                else:
+                    conv = await asyncio.to_thread(
+                        converter.convert_image_to_tg_sticker, clean_png, tg_out_path
+                    )
+                if not conv.ok:
+                    raise converter.ConversionError("；".join(conv.issues))
+                await tg_uploader.add(conv, None)
+                tg_out_path.unlink(missing_ok=True)
+                succeeded = True
+
+            if need_wa and wa_converter is not None:
+                wa_dst = job_dir / f"wa_{tag}.webp"
+                wa_item = await asyncio.to_thread(
+                    wa_converter.convert_static_to_wa_webp, clean_png, wa_dst
+                )
+                wa_files.append(wa_item)
+                succeeded = True
+        else:
+            from modules import animator  # 懶載入
+
+            if tg_uploader is not None:
+                tg_out_path = job_dir / f"tg_{tag}.webm"
+                if need_tg_emoji:
+                    conv = await asyncio.to_thread(
+                        animator.animate_to_tg_emoji, clean_png, tg_out_path, anim_mode
+                    )
+                else:
+                    conv = await asyncio.to_thread(
+                        animator.animate_to_tg_sticker, clean_png, tg_out_path, anim_mode
+                    )
+                if not conv.ok:
+                    raise converter.ConversionError("；".join(conv.issues))
+                await tg_uploader.add(conv, None)
+                tg_out_path.unlink(missing_ok=True)
+                succeeded = True
+
+            if need_wa and wa_converter is not None:
+                wa_dst = job_dir / f"wa_{tag}.webp"
+                wa_item = await asyncio.to_thread(
+                    animator.animate_to_wa_webp, clean_png, wa_dst, anim_mode
+                )
+                wa_files.append(wa_item)
+                succeeded = True
+
+        return succeeded
+    finally:
+        if tg_out_path is not None:
+            tg_out_path.unlink(missing_ok=True)
+
+
 async def run_threads_conversion(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -727,7 +906,7 @@ async def run_threads_conversion(
     target: str,
 ) -> None:
     """
-    串流執行 Threads 媒體下載 → 去背 → 轉檔 → 輸出（TG Sticker / TG Emoji / WhatsApp / All）。
+    串流執行 Threads 媒體下載 →（可選合集切割）／去背 →（靜態／動態動畫）→ 轉檔輸出。
     """
     user = update.effective_user
     if context.user_data.get("busy"):
@@ -753,12 +932,25 @@ async def run_threads_conversion(
     op_username = data.get("op_username") or "threads"
     shortcode = data.get("shortcode") or "post"
     bg_mode = data.get("bg_mode", "local")
+    anim_mode = data.get("anim_mode", "static")
+    split_sheets = bool(data.get("split_sheets", False))
 
-    header = (
-        f"{build_threads_summary_html(data)}\n"
-        f"<b>去背模式：</b>{BG_MODE_LABELS.get(bg_mode, bg_mode)}\n"
-        f"<b>輸出目標：</b>{OUT_TARGET_LABELS.get(target, target)}"
-    )
+    sheet_splitter = None
+    if split_sheets:
+        from modules import sheet_splitter as _sheet_splitter
+
+        sheet_splitter = _sheet_splitter
+
+    extra_lines = []
+    if data.get("image_count", 0) > 0:
+        if split_sheets:
+            extra_lines.append("<b>合集切割：</b>✂️ 自動切割成多張")
+        else:
+            extra_lines.append(f"<b>去背模式：</b>{BG_MODE_LABELS.get(bg_mode, bg_mode)}")
+        extra_lines.append(f"<b>動態效果：</b>{ANIM_MODE_LABELS.get(anim_mode, anim_mode)}")
+    extra_lines.append(f"<b>輸出目標：</b>{OUT_TARGET_LABELS.get(target, target)}")
+
+    header = f"{build_threads_summary_html(data)}\n" + "\n".join(extra_lines)
     progress = ProgressMessage(status, header)
     failures: list[str] = []
     fallback_notices: list[str] = []
@@ -835,46 +1027,87 @@ async def run_threads_conversion(
                             if await asyncio.to_thread(_is_single_frame_gif, raw_path):
                                 effective_type = "image"
 
-                        item_succeeded = False
                         if effective_type == "image":
-                            canvas_size = 100 if (need_tg_emoji and not need_wa and not need_tg_sticker) else 512
-                            bg_res = await asyncio.to_thread(
-                                bg_remover.process_image_for_sticker,
-                                raw_path,
-                                clean_png,
-                                canvas_size,
-                                active_bg_mode,
+                            canvas_size = (
+                                100
+                                if (need_tg_emoji and not need_wa and not need_tg_sticker and anim_mode == "static")
+                                else 512
                             )
-                            if bg_res.fallback_notice:
-                                fallback_notices.append(bg_res.fallback_notice)
-                                # 配額不足時之後直接用 local，唔再重複撞 API
-                                active_bg_mode = "local"
-
-                            if tg_uploader is not None:
-                                tg_out_path = job_dir / f"tg_{idx:03d}.webp"
-                                if need_tg_emoji:
-                                    conv = await asyncio.to_thread(
-                                        converter.convert_webp, clean_png, tg_out_path
-                                    )
-                                else:
-                                    conv = await asyncio.to_thread(
-                                        converter.convert_image_to_tg_sticker, clean_png, tg_out_path
-                                    )
-                                if not conv.ok:
-                                    raise converter.ConversionError("；".join(conv.issues))
-                                await tg_uploader.add(conv, None)
-                                tg_out_path.unlink(missing_ok=True)
-                                item_succeeded = True
-
-                            if need_wa and wa_converter is not None:
-                                wa_dst = job_dir / f"wa_{idx:03d}.webp"
-                                wa_item = await asyncio.to_thread(
-                                    wa_converter.convert_static_to_wa_webp, clean_png, wa_dst
+                            det = None
+                            if split_sheets and sheet_splitter is not None:
+                                det = await asyncio.to_thread(
+                                    sheet_splitter.detect_sprite_sheet, raw_path
                                 )
-                                wa_files.append(wa_item)
-                                item_succeeded = True
+
+                            if det is not None and (det.is_grid or len(det.boxes) >= 4):
+                                from PIL import Image
+
+                                cell_total = len(det.boxes)
+                                with Image.open(raw_path) as sheet_im:
+                                    sheet_im.seek(0)
+                                    for c_idx, box in enumerate(det.boxes, start=1):
+                                        if c_idx == 1 or c_idx % 4 == 0 or c_idx == cell_total:
+                                            await progress.update(
+                                                f"✂️ 切割並轉換第 {idx}/{total} 張合集（{c_idx}/{cell_total}）…\n"
+                                                f"{progress_bar(c_idx - 1, cell_total)}\n"
+                                                f"✅ 成功 {processed_ok}｜❌ 失敗 {len(failures)}"
+                                            )
+                                        cell_png = job_dir / f"cell_{idx:03d}_{c_idx:03d}.png"
+                                        try:
+                                            await asyncio.to_thread(
+                                                sheet_splitter.slice_cell_to_png,
+                                                sheet_im,
+                                                box,
+                                                det.bg_color,
+                                                det.transparent_bg,
+                                                cell_png,
+                                                canvas_size,
+                                            )
+                                            if await _emit_clean_png_to_targets(
+                                                cell_png,
+                                                f"{idx:03d}_{c_idx:03d}",
+                                                anim_mode,
+                                                need_tg_emoji,
+                                                tg_uploader,
+                                                need_wa,
+                                                wa_converter,
+                                                wa_files,
+                                                job_dir,
+                                            ):
+                                                processed_ok += 1
+                                        except Exception as ce:
+                                            logger.warning("Threads 第 %d 張第 %d 格失敗：%s", idx, c_idx, ce)
+                                            failures.append(f"第 {idx} 張第 {c_idx} 格：{ce}")
+                                        finally:
+                                            cell_png.unlink(missing_ok=True)
+                                            gc.collect()
+                            else:
+                                bg_res = await asyncio.to_thread(
+                                    bg_remover.process_image_for_sticker,
+                                    raw_path,
+                                    clean_png,
+                                    canvas_size,
+                                    active_bg_mode,
+                                )
+                                if bg_res.fallback_notice:
+                                    fallback_notices.append(bg_res.fallback_notice)
+                                    active_bg_mode = "local"
+
+                                if await _emit_clean_png_to_targets(
+                                    clean_png,
+                                    f"{idx:03d}",
+                                    anim_mode,
+                                    need_tg_emoji,
+                                    tg_uploader,
+                                    need_wa,
+                                    wa_converter,
+                                    wa_files,
+                                    job_dir,
+                                ):
+                                    processed_ok += 1
                         else:
                             # 影片 / 動態 GIF 處理
+                            item_succeeded = False
                             if tg_uploader is not None:
                                 tg_out_path = job_dir / f"tg_{idx:03d}.webm"
                                 if need_tg_emoji:
@@ -899,8 +1132,8 @@ async def run_threads_conversion(
                                 wa_files.append(wa_item)
                                 item_succeeded = True
 
-                        if item_succeeded:
-                            processed_ok += 1
+                            if item_succeeded:
+                                processed_ok += 1
                     except Exception as e:
                         logger.warning("Threads 第 %d 個媒體處理失敗：%s", idx, e)
                         failures.append(f"第 {idx} 個（{media_type}）：{e}")
@@ -961,7 +1194,7 @@ async def run_threads_conversion(
                 if need_wa:
                     if wa_packs:
                         lines.append(
-                            f"💚 <b>WhatsApp (.wastickers)：</b>已發送 {len(wa_packs)} 個套件（共 {len(wa_files)} 張原圖/片）"
+                            f"💚 <b>WhatsApp (.wastickers)：</b>已發送 {len(wa_packs)} 個套件（共 {len(wa_files)} 張貼圖）"
                         )
                     else:
                         lines.append("❌ WhatsApp 套件生成失敗（無成功項目）。")
@@ -982,6 +1215,268 @@ async def run_threads_conversion(
         logger.exception("Threads 轉換流程出錯")
         progress.header = ""
         await progress.update("⚠️ 處理 Threads 貼圖途中發生未預期錯誤，請稍後再試。", force=True)
+    finally:
+        SESSIONS.delete(sess.session_id)
+        context.user_data["busy"] = False
+        gc.collect()
+
+
+# ---------------------------------------------------------------------------
+# 流程 E：直接傳送圖片／合集圖 → 自動切格／去背／自動動畫 → TG / WhatsApp
+# ---------------------------------------------------------------------------
+async def run_upload_conversion(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    status: Message,
+    sess: UserSession,
+    target: str,
+) -> None:
+    """串流處理直接上傳嘅單張圖片或合集貼圖（支援切割 + 靜態／自動動畫）。"""
+    user = update.effective_user
+    if context.user_data.get("busy"):
+        await status.edit_text("⏳ 你上一個任務仲處理緊，請等佢完成先再試。")
+        return
+    context.user_data["busy"] = True
+
+    from modules import bg_remover  # 懶載入
+
+    need_wa = target in ("wa", "all")
+    need_tg_sticker = target in ("tg_sticker", "all")
+    need_tg_emoji = target == "tg_emoji"
+    wa_converter = None
+    if need_wa:
+        from modules import wa_converter as _wa_converter
+
+        wa_converter = _wa_converter
+
+    data = sess.data
+    file_id = data["file_id"]
+    split_mode = data.get("split_mode", "no")
+    bg_mode = data.get("bg_mode", "local")
+    anim_mode = data.get("anim_mode", "static")
+    raw_title = data.get("title") or "Custom"
+
+    sheet_splitter = None
+    if split_mode == "yes":
+        from modules import sheet_splitter as _sheet_splitter
+
+        sheet_splitter = _sheet_splitter
+
+    summary_lines = [
+        build_upload_summary_html(data),
+        f"<b>切割設定：</b>{SPLIT_MODE_LABELS.get(split_mode, split_mode)}",
+    ]
+    if split_mode != "yes":
+        summary_lines.append(f"<b>去背模式：</b>{BG_MODE_LABELS.get(bg_mode, bg_mode)}")
+    summary_lines.append(f"<b>動態效果：</b>{ANIM_MODE_LABELS.get(anim_mode, anim_mode)}")
+    summary_lines.append(f"<b>輸出目標：</b>{OUT_TARGET_LABELS.get(target, target)}")
+
+    progress = ProgressMessage(status, "\n".join(summary_lines))
+    failures: list[str] = []
+    notices: list[str] = []
+
+    try:
+        if CONVERSION_SEMAPHORE.locked():
+            await progress.update(
+                "⏳ 系統而家處理緊另一個轉檔任務，你嘅請求已加入排隊，請稍候…",
+                force=True,
+            )
+
+        async with CONVERSION_SEMAPHORE:
+            with tempfile.TemporaryDirectory(prefix="img_job_") as tmp_dir:
+                job_dir = Path(tmp_dir)
+                out_dir = job_dir / "packs"
+                out_dir.mkdir(exist_ok=True)
+                src_path = job_dir / "source_image"
+
+                await progress.update("⬇️ 下載緊原圖並準備處理…", force=True)
+                tg_file = await context.bot.get_file(file_id)
+                await tg_file.download_to_drive(custom_path=src_path)
+
+                bot_username = (await context.bot.get_me()).username or "StickerBot"
+                base_name = f"img_{user.id if user else 0}"
+
+                tg_uploader: emoji_uploader.EmojiUploader | None = None
+                if need_tg_sticker:
+                    tg_uploader = emoji_uploader.EmojiUploader(
+                        context.bot,
+                        user_id=user.id,
+                        set_name=emoji_uploader.generate_set_name(base_name, bot_username),
+                        title=emoji_uploader.build_title(raw_title, tag=" Stickers"),
+                        sticker_type="regular",
+                    )
+                elif need_tg_emoji:
+                    tg_uploader = emoji_uploader.EmojiUploader(
+                        context.bot,
+                        user_id=user.id,
+                        set_name=emoji_uploader.generate_set_name(base_name, bot_username),
+                        title=emoji_uploader.build_title(raw_title, tag=" Emoji"),
+                        sticker_type="custom_emoji",
+                    )
+
+                wa_files = []
+                processed_ok = 0
+                canvas_size = (
+                    100
+                    if (need_tg_emoji and not need_wa and not need_tg_sticker and anim_mode == "static")
+                    else 512
+                )
+
+                det = None
+                if split_mode == "yes" and sheet_splitter is not None:
+                    det = await asyncio.to_thread(sheet_splitter.detect_sprite_sheet, src_path)
+                    if not det.boxes:
+                        notices.append("⚠️ 未能從圖中切出多格區域，已自動改用單張圖片處理。")
+
+                if det is not None and det.boxes:
+                    from PIL import Image
+
+                    cell_total = len(det.boxes)
+                    await progress.update(
+                        f"✂️ 已偵測到 {cell_total} 格，開始逐張去背與轉檔…", force=True
+                    )
+                    with Image.open(src_path) as sheet_im:
+                        sheet_im.seek(0)
+                        for idx, box in enumerate(det.boxes, start=1):
+                            if idx == 1 or idx % 4 == 0 or idx == cell_total:
+                                await progress.update(
+                                    f"⏳ 處理中 {idx}/{cell_total}…\n"
+                                    f"{progress_bar(idx - 1, cell_total)}\n"
+                                    f"✅ 成功 {processed_ok}｜❌ 失敗 {len(failures)}"
+                                )
+                            cell_png = job_dir / f"cell_{idx:03d}.png"
+                            try:
+                                await asyncio.to_thread(
+                                    sheet_splitter.slice_cell_to_png,
+                                    sheet_im,
+                                    box,
+                                    det.bg_color,
+                                    det.transparent_bg,
+                                    cell_png,
+                                    canvas_size,
+                                )
+                                if await _emit_clean_png_to_targets(
+                                    cell_png,
+                                    f"{idx:03d}",
+                                    anim_mode,
+                                    need_tg_emoji,
+                                    tg_uploader,
+                                    need_wa,
+                                    wa_converter,
+                                    wa_files,
+                                    job_dir,
+                                ):
+                                    processed_ok += 1
+                            except Exception as e:
+                                logger.warning("合集第 %d 格失敗：%s", idx, e)
+                                failures.append(f"第 {idx} 格：{e}")
+                            finally:
+                                cell_png.unlink(missing_ok=True)
+                                gc.collect()
+                else:
+                    clean_png = job_dir / "clean_001.png"
+                    await progress.update("⚙️ 處理圖片並轉檔中…", force=True)
+                    try:
+                        bg_res = await asyncio.to_thread(
+                            bg_remover.process_image_for_sticker,
+                            src_path,
+                            clean_png,
+                            canvas_size,
+                            bg_mode,
+                        )
+                        if bg_res.fallback_notice:
+                            notices.append(bg_res.fallback_notice)
+                        if await _emit_clean_png_to_targets(
+                            clean_png,
+                            "001",
+                            anim_mode,
+                            need_tg_emoji,
+                            tg_uploader,
+                            need_wa,
+                            wa_converter,
+                            wa_files,
+                            job_dir,
+                        ):
+                            processed_ok += 1
+                    except Exception as e:
+                        logger.warning("單張圖片處理失敗：%s", e)
+                        failures.append(f"圖片處理：{e}")
+                    finally:
+                        clean_png.unlink(missing_ok=True)
+                        gc.collect()
+
+                src_path.unlink(missing_ok=True)
+                gc.collect()
+
+                wa_packs = []
+                wa_notes: list[str] = []
+                if need_wa and wa_converter is not None and wa_files:
+                    await progress.update("📦 打包緊 WhatsApp (.wastickers) 檔案…", force=True)
+                    wa_packs = await asyncio.to_thread(
+                        wa_converter.build_wastickers_packs,
+                        wa_files,
+                        out_dir,
+                        raw_title,
+                        bot_username,
+                        None,
+                        True,
+                    )
+                    chat_id = update.effective_chat.id
+                    for pack in wa_packs:
+                        kind_tag = "動態" if pack.is_animated else "靜態"
+                        cap = [
+                            f"💚 {pack.title}（{kind_tag}・{pack.sticker_count} 張）",
+                            "💡 用「Sticker Maker」或支援 .wastickers 嘅 App 開啟即可匯入 WhatsApp！",
+                        ]
+                        if pack.notes:
+                            wa_notes.extend(pack.notes)
+                            cap.append("ℹ️ " + "；".join(pack.notes))
+                        with pack.path.open("rb") as fh:
+                            await context.bot.send_document(
+                                chat_id=chat_id,
+                                document=fh,
+                                filename=pack.path.name,
+                                caption="\n".join(cap),
+                                read_timeout=60,
+                                write_timeout=60,
+                            )
+                        pack.path.unlink(missing_ok=True)
+                        gc.collect()
+
+                lines = ["🎉 <b>圖片貼圖轉換完成！</b>", ""]
+                if tg_uploader is not None:
+                    if tg_uploader.created:
+                        label = "Custom Emoji" if need_tg_emoji else "TG Sticker Pack"
+                        lines.append(
+                            f'✨ <b>{label}：</b><a href="{tg_uploader.link}">{tg_uploader.link}</a>（{tg_uploader.count} 張）'
+                        )
+                    else:
+                        lines.append("❌ Telegram 套件建立失敗（無成功項目）。")
+
+                if need_wa:
+                    if wa_packs:
+                        lines.append(
+                            f"💚 <b>WhatsApp (.wastickers)：</b>已發送 {len(wa_packs)} 個套件（共 {len(wa_files)} 張貼圖）"
+                        )
+                    else:
+                        lines.append("❌ WhatsApp 套件生成失敗（無成功項目）。")
+
+                if notices:
+                    lines.append("")
+                    lines.extend(html.escape(n) for n in dict.fromkeys(notices))
+                if wa_notes:
+                    lines.append("ℹ️ " + html.escape("；".join(dict.fromkeys(wa_notes))))
+                if failures:
+                    shown = "\n".join(f"• {html.escape(f)}" for f in failures[:8])
+                    more = f"\n…仲有 {len(failures) - 8} 個" if len(failures) > 8 else ""
+                    lines.append(f"\n<b>失敗詳情：</b>\n{shown}{more}")
+
+                progress.header = ""
+                await progress.update("\n".join(lines), force=True)
+    except Exception:
+        logger.exception("圖片轉換流程出錯")
+        progress.header = ""
+        await progress.update("⚠️ 處理圖片時發生未預期錯誤，請稍後再試。", force=True)
     finally:
         SESSIONS.delete(sess.session_id)
         context.user_data["busy"] = False
@@ -1043,6 +1538,33 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         step = parts[2]
         summary = build_threads_summary_html(sess.data)
         has_images = sess.data.get("image_count", 0) > 0
+        has_grid = bool(sess.data.get("has_grid", False))
+
+        if step == "split" and len(parts) >= 4:
+            choice = parts[3]
+            await query.answer()
+            if choice == "yes":
+                sess.data["split_sheets"] = True
+                sess.data["bg_mode"] = "local"
+                await query.message.edit_text(
+                    f"{summary}\n"
+                    "<b>合集切割：</b>✂️ 自動切割成多張\n\n"
+                    "<b>請選擇動態效果：</b>",
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=build_anim_keyboard("th", sid, back_cb=f"th:{sid}:back_split"),
+                )
+            else:
+                sess.data["split_sheets"] = False
+                await query.message.edit_text(
+                    f"{summary}\n"
+                    "<b>合集切割：</b>🖼️ 保留單張\n\n"
+                    "<b>請選擇圖片去背模式：</b>",
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=build_bg_keyboard("th", sid, back_cb=f"th:{sid}:back_split"),
+                )
+            return
 
         if step == "bg" and len(parts) >= 4:
             mode = parts[3]
@@ -1057,7 +1579,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                         "建議改用「⚡ 純色極速去背 (預設)」或「🖼️ 原圖不去背」：",
                         parse_mode=ParseMode.HTML,
                         disable_web_page_preview=True,
-                        reply_markup=build_threads_bg_keyboard(sid),
+                        reply_markup=build_bg_keyboard(
+                            "th", sid, back_cb=f"th:{sid}:back_split" if has_grid else None
+                        ),
                     )
                     return
 
@@ -1066,20 +1590,65 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await query.message.edit_text(
                 f"{summary}\n"
                 f"<b>已選去背模式：</b>{BG_MODE_LABELS.get(mode, mode)}\n\n"
-                "<b>步驟 2 / 2：請選擇輸出目標</b>",
+                "<b>步驟 2 / 3：請選擇動態效果</b>",
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
-                reply_markup=build_threads_output_keyboard(sid, has_images=has_images),
+                reply_markup=build_anim_keyboard("th", sid, back_cb=f"th:{sid}:back_bg"),
             )
             return
 
-        if step == "back":
+        if step == "anim" and len(parts) >= 4:
+            anim_mode = parts[3]
             await query.answer()
+            sess.data["anim_mode"] = anim_mode
+            mode_info = (
+                "<b>合集切割：</b>✂️ 自動切割成多張"
+                if sess.data.get("split_sheets")
+                else f"<b>已選去背模式：</b>{BG_MODE_LABELS.get(sess.data.get('bg_mode', 'local'))}"
+            )
             await query.message.edit_text(
-                f"{summary}\n\n<b>步驟 1 / 2：請選擇圖片去背模式</b>",
+                f"{summary}\n"
+                f"{mode_info}\n"
+                f"<b>已選動態效果：</b>{ANIM_MODE_LABELS.get(anim_mode, anim_mode)}\n\n"
+                "<b>步驟 3 / 3：請選擇輸出目標</b>",
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
-                reply_markup=build_threads_bg_keyboard(sid),
+                reply_markup=build_output_keyboard("th", sid, back_cb=f"th:{sid}:back_anim"),
+            )
+            return
+
+        if step == "back_split":
+            await query.answer()
+            await query.message.edit_text(
+                f"{summary}\n\n"
+                f"🔍 <b>偵測到高解像度合集圖（約 {sess.data.get('grid_hint_count', 0)} 格）！</b>\n"
+                "<b>步驟 1：係咪要自動切割合集圖？</b>",
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=build_split_keyboard("th", sid, is_threads=True),
+            )
+            return
+
+        if step in ("back", "back_bg"):
+            await query.answer()
+            await query.message.edit_text(
+                f"{summary}\n\n<b>請選擇圖片去背模式：</b>",
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=build_bg_keyboard(
+                    "th", sid, back_cb=f"th:{sid}:back_split" if has_grid else None
+                ),
+            )
+            return
+
+        if step == "back_anim":
+            await query.answer()
+            back_cb = f"th:{sid}:back_split" if sess.data.get("split_sheets") else f"th:{sid}:back_bg"
+            await query.message.edit_text(
+                f"{summary}\n\n<b>請選擇動態效果：</b>",
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=build_anim_keyboard("th", sid, back_cb=back_cb if has_images else None),
             )
             return
 
@@ -1092,6 +1661,122 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await run_threads_conversion(update, context, query.message, sess, target)
             return
 
+    # --- Feature A/B: 直接傳圖／合集圖互動 ---
+    if prefix == "up" and sess.kind == "upload":
+        step = parts[2]
+        summary = build_upload_summary_html(sess.data)
+
+        if step == "split" and len(parts) >= 4:
+            choice = parts[3]
+            await query.answer()
+            sess.data["split_mode"] = choice
+            if choice == "yes":
+                sess.data["bg_mode"] = "local"
+                await query.message.edit_text(
+                    f"{summary}\n"
+                    "<b>已選模式：</b>✂️ 自動切割合集圖 (變多張)\n\n"
+                    "<b>步驟 2 / 3：請選擇動態效果</b>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=build_anim_keyboard("up", sid, back_cb=f"up:{sid}:back_split"),
+                )
+            else:
+                await query.message.edit_text(
+                    f"{summary}\n"
+                    "<b>已選模式：</b>🖼️ 當單張圖處理\n\n"
+                    "<b>步驟 2 / 4：請選擇去背模式</b>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=build_bg_keyboard("up", sid, back_cb=f"up:{sid}:back_split"),
+                )
+            return
+
+        if step == "bg" and len(parts) >= 4:
+            mode = parts[3]
+            if mode == "api":
+                from modules import bg_remover  # 懶載入檢查 API key
+
+                if not bg_remover.has_remove_bg_api_key():
+                    await query.answer("未設定 REMOVE_BG_API_KEY", show_alert=False)
+                    await query.message.edit_text(
+                        f"{summary}\n\n"
+                        "⚠️ <b>伺服器未設定 <code>REMOVE_BG_API_KEY</code>，未能使用 AI 精準去背。</b>\n"
+                        "建議改用「⚡ 純色極速去背 (預設)」或「🖼️ 原圖不去背」：",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=build_bg_keyboard("up", sid, back_cb=f"up:{sid}:back_split"),
+                    )
+                    return
+
+            await query.answer()
+            sess.data["bg_mode"] = mode
+            await query.message.edit_text(
+                f"{summary}\n"
+                f"<b>已選去背模式：</b>{BG_MODE_LABELS.get(mode, mode)}\n\n"
+                "<b>步驟 3 / 4：請選擇動態效果</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_anim_keyboard("up", sid, back_cb=f"up:{sid}:back_bg"),
+            )
+            return
+
+        if step == "anim" and len(parts) >= 4:
+            anim_mode = parts[3]
+            await query.answer()
+            sess.data["anim_mode"] = anim_mode
+            split_mode = sess.data.get("split_mode", "no")
+            mode_line = (
+                "<b>切割設定：</b>✂️ 自動切割合集圖"
+                if split_mode == "yes"
+                else f"<b>已選去背模式：</b>{BG_MODE_LABELS.get(sess.data.get('bg_mode', 'local'))}"
+            )
+            await query.message.edit_text(
+                f"{summary}\n"
+                f"{mode_line}\n"
+                f"<b>已選動態效果：</b>{ANIM_MODE_LABELS.get(anim_mode, anim_mode)}\n\n"
+                "<b>最後一步：請選擇輸出目標</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_output_keyboard("up", sid, back_cb=f"up:{sid}:back_anim"),
+            )
+            return
+
+        if step == "back_split":
+            await query.answer()
+            await query.message.edit_text(
+                f"{summary}\n\n<b>步驟 1：請選擇處理方式</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_split_keyboard("up", sid, is_threads=False),
+            )
+            return
+
+        if step == "back_bg":
+            await query.answer()
+            await query.message.edit_text(
+                f"{summary}\n\n<b>請選擇去背模式：</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_bg_keyboard("up", sid, back_cb=f"up:{sid}:back_split"),
+            )
+            return
+
+        if step == "back_anim":
+            await query.answer()
+            back_cb = (
+                f"up:{sid}:back_split"
+                if sess.data.get("split_mode") == "yes"
+                else f"up:{sid}:back_bg"
+            )
+            await query.message.edit_text(
+                f"{summary}\n\n<b>請選擇動態效果：</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_anim_keyboard("up", sid, back_cb=back_cb),
+            )
+            return
+
+        if step == "out" and len(parts) >= 4:
+            target = parts[3]
+            if context.user_data.get("busy"):
+                await query.answer("⏳ 你仲有任務處理緊，請稍候。", show_alert=True)
+                return
+            await query.answer()
+            await run_upload_conversion(update, context, query.message, sess, target)
+            return
+
     await query.answer("無效嘅操作。", show_alert=True)
 
 
@@ -1102,11 +1787,12 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
         "👋 你好！我係 All-in-One 貼圖轉換 Bot！\n\n"
         "你可以試下：\n"
-        "1️⃣ 轉發任何一張 TG Sticker，或貼上 https://t.me/addstickers/xxx\n"
+        "1️⃣ 轉發 TG Sticker，或貼上 https://t.me/addstickers/xxx\n"
         "   → 自由揀轉做 ✨ TG Custom Emoji 或 💚 WhatsApp (.wastickers)\n\n"
-        "2️⃣ 貼上任何公開 Threads 帖文連結（threads.net / threads.com）\n"
-        "   → 自動抓取主帖＋樓主自回串圖片/影片，支援去背，一鍵整成\n"
-        "      🎨 TG Sticker、✨ TG Custom Emoji 或 💚 WhatsApp 貼圖包！\n\n"
+        "2️⃣ 直接傳送圖片／多格貼圖合集圖（Photo 或未壓縮檔案）\n"
+        "   → 自動偵測 5×8 等多格合集並逐格去背切割，仲可加「郁吓郁吓」動態效果！\n\n"
+        "3️⃣ 貼上任何公開 Threads 帖文連結（threads.net / threads.com）\n"
+        "   → 自動抓取主帖＋樓主自回串媒體，一鍵整成 TG Sticker / Custom Emoji / WhatsApp！\n\n"
         "輸入 /help 睇詳細說明。"
     )
 
@@ -1117,11 +1803,14 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "【功能 1：Telegram 貼圖套件轉換】\n"
         "• 轉發一張 Sticker 或貼上 t.me/addstickers/xxx 連結\n"
         "• 揀「✨ TG Custom Emoji」→ 自動建立 addemoji 套件\n"
-        "• 揀「💚 WhatsApp (.wastickers)」→ 自動分離靜態/動態、按 3–30 張智能分包，傳送 .wastickers 檔案\n\n"
-        "【功能 2：Threads 公開帖文變貼圖】\n"
-        "• 貼上 threads.net / threads.com 公開帖文連結（支援樓主自回串）\n"
-        "• 步驟 1：揀去背模式（⚡ 純色極速去背 / 🪄 AI 去背 API / 🖼️ 原圖）\n"
-        "• 步驟 2：揀輸出目標（🎨 TG Sticker / ✨ Custom Emoji / 💚 WhatsApp / 📦 全部要）\n\n"
+        "• 揀「💚 WhatsApp (.wastickers)」→ 自動分離靜態/動態、按 3–30 張智能分包\n\n"
+        "【功能 2：直接上傳圖片／合集貼圖（新增切割 + 自動動畫）】\n"
+        "• 傳送任何圖片或未壓縮圖片檔（例如 5×8 = 40 格合集圖）\n"
+        "• 可選「✂️ 自動切割合集圖」或「🖼️ 當單張圖處理」\n"
+        "• 支援加入動態效果：靜態 / 💃搖擺 / 🦘彈跳 / 💓心跳\n\n"
+        "【功能 3：Threads 公開帖文變貼圖】\n"
+        "• 貼上 threads.net / threads.com 公開帖文連結（支援樓主自回串與合集圖偵測）\n"
+        "• 支援去背（⚡純色極速 / 🪄AI API / 🖼️原圖）同自動動態效果\n\n"
         "支援格式：🎬 影片 .webm/.mp4｜✨ 向量 .tgs｜🖼 靜態圖片"
     )
 
@@ -1145,6 +1834,71 @@ async def on_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await prompt_tg_pack_target(update, context, sticker.set_name)
 
 
+async def on_image_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """處理用戶直接傳送嘅圖片（Photo 或未壓縮 Image Document），自動預檢合集格數。"""
+    message = update.effective_message
+    user = update.effective_user
+
+    file_id: str | None = None
+    title = "Custom"
+    if message.photo:
+        photo = message.photo[-1]
+        file_id = photo.file_id
+    elif message.document:
+        doc = message.document
+        if doc.file_size and doc.file_size > 25 * 1024 * 1024:
+            await message.reply_text("⚠️ 圖片檔案超過 25MB，請壓縮少少再傳送。")
+            return
+        file_id = doc.file_id
+        if doc.file_name:
+            title = Path(doc.file_name).stem or "Custom"
+
+    if not file_id:
+        return
+
+    status = await message.reply_text("🔍 檢查緊圖片尺寸同合集格數，請稍候…")
+    from modules import sheet_splitter  # 懶載入
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="img_probe_") as probe_dir:
+            probe_path = Path(probe_dir) / "upload_probe"
+            tg_file = await context.bot.get_file(file_id)
+            await tg_file.download_to_drive(custom_path=probe_path)
+            det = await asyncio.to_thread(sheet_splitter.detect_sprite_sheet, probe_path)
+            probe_path.unlink(missing_ok=True)
+    except Exception as e:
+        logger.warning("讀取上傳圖片失敗：%s", e)
+        await status.edit_text("⚠️ 無法讀取呢張圖片，請確認格式係 PNG / JPG / WebP。")
+        return
+    finally:
+        gc.collect()
+
+    sess_data = {
+        "file_id": file_id,
+        "title": title,
+        "width": det.width,
+        "height": det.height,
+        "is_grid": det.is_grid,
+        "detected_count": len(det.boxes),
+        "rows": det.rows,
+        "cols": det.cols,
+        "split_mode": "yes" if det.is_grid else "no",
+        "bg_mode": "local",
+        "anim_mode": "static",
+    }
+    sess = SESSIONS.create(
+        user_id=user.id if user else 0,
+        kind="upload",
+        data=sess_data,
+    )
+    summary = build_upload_summary_html(sess_data)
+    await status.edit_text(
+        f"{summary}\n\n<b>步驟 1：請選擇處理方式</b>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=build_split_keyboard("up", sess.session_id, is_threads=False),
+    )
+
+
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = update.effective_message.text or ""
 
@@ -1160,8 +1914,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     await update.effective_message.reply_text(
         "🤔 我睇唔明呢個訊息。\n"
-        "請轉發一張 Sticker、貼上 https://t.me/addstickers/xxx 連結，\n"
-        "或者貼上一條公開嘅 Threads 帖文連結（threads.net / threads.com）。"
+        "你可以：\n"
+        "• 轉發一張 Sticker 或貼上 https://t.me/addstickers/xxx\n"
+        "• 直接傳送圖片／合集貼圖給我自動切割及製作動態貼圖\n"
+        "• 貼上公開嘅 Threads 帖文連結（threads.net / threads.com）"
     )
 
 
@@ -1224,6 +1980,7 @@ def main() -> None:
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.Sticker.ALL, on_sticker))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_image_upload))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
 

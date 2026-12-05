@@ -172,6 +172,7 @@ def remove_bg_floodfill(
     img: Image.Image,
     tolerance: float = DEFAULT_TOLERANCE,
     feather_band: float = FEATHER_BAND,
+    bg_color: tuple[int, int, int] | None = None,
 ) -> Image.Image:
     """
     本地邊緣 BFS 泛洪去背（零 AI 模型負擔）：
@@ -191,7 +192,10 @@ def remove_bg_floodfill(
 
     raw = work.tobytes()
     out = bytearray(raw)
-    br, bg, bb = _detect_corner_bg_color(raw, w, h, tolerance)
+    if bg_color is not None:
+        br, bg, bb = int(bg_color[0]), int(bg_color[1]), int(bg_color[2])
+    else:
+        br, bg, bb = _detect_corner_bg_color(raw, w, h, tolerance)
 
     tol_sq = int(tolerance * tolerance)
     bg_mask = bytearray(total)  # 1 = 確認為外部背景
