@@ -39,6 +39,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    MessageEntity,
     Sticker,
     StickerSet,
     Update,
@@ -132,6 +133,11 @@ SPLIT_MODE_LABELS = {
     "no": "🖼️ 當單張圖處理",
 }
 
+TG_TARGET_LABELS = {
+    "emoji": "✨ TG Custom Emoji",
+    "wa": "💚 WhatsApp (.wastickers)",
+}
+
 OUT_TARGET_LABELS = {
     "tg_sticker": "🎨 TG Sticker Pack",
     "tg_emoji": "✨ TG Custom Emoji",
@@ -151,7 +157,7 @@ MAX_SESSIONS = 200
 class UserSession:
     session_id: str
     user_id: int
-    kind: str                       # "tg_pack" | "threads" | "upload"
+    kind: str                       # "tg_pack" | "threads" | "upload" | "line" | "rename"
     created_at: float = field(default_factory=time.monotonic)
     data: dict[str, Any] = field(default_factory=dict)
 
@@ -203,11 +209,51 @@ class SessionStore:
         candidates.sort(key=lambda s: s.created_at, reverse=True)
         return candidates[0]
 
+    def get_pending_title(self, user_id: int) -> UserSession | None:
+        self.cleanup_expired()
+        candidates = [
+            sess for sess in self._store.values()
+            if sess.user_id == user_id and sess.data.get("awaiting_title")
+        ]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda s: s.created_at, reverse=True)
+        return candidates[0]
+
+    def get_pending_rename(self, user_id: int) -> UserSession | None:
+        self.cleanup_expired()
+        candidates = [
+            sess for sess in self._store.values()
+            if sess.user_id == user_id
+            and sess.kind == "rename"
+            and sess.data.get("rename_step") in ("awaiting_pack", "awaiting_title")
+        ]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda s: s.created_at, reverse=True)
+        return candidates[0]
+
     def clear_pending_selections(self, user_id: int) -> None:
         self.cleanup_expired()
         for sess in self._store.values():
             if sess.user_id == user_id and sess.data.get("awaiting_selection"):
                 sess.data["awaiting_selection"] = False
+
+    def clear_pending_inputs(self, user_id: int) -> None:
+        """清除所有等待回覆狀態（編號篩選 / 自訂名稱 / /rename 流程）。"""
+        self.cleanup_expired()
+        rename_ids: list[str] = []
+        for sid, sess in self._store.items():
+            if sess.user_id != user_id:
+                continue
+            if sess.data.get("awaiting_selection"):
+                sess.data["awaiting_selection"] = False
+            if sess.data.get("awaiting_title"):
+                sess.data["awaiting_title"] = False
+            if sess.kind == "rename":
+                rename_ids.append(sid)
+        for sid in rename_ids:
+            self._store.pop(sid, None)
 
     def delete(self, session_id: str) -> None:
         self._store.pop(session_id, None)
@@ -363,6 +409,135 @@ def build_output_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
+CUSTOM_TITLE_PROMPT_TEXT = (
+    "請直接輸入新嘅貼圖包名稱（中英文、Emoji 皆可，最多 64 字；輸入 <code>cancel</code> 取消）："
+)
+
+
+def build_title_choice_keyboard(
+    prefix: str, session_id: str, back_cb: str | None = None
+) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton("✅ 用預設名直接整", callback_data=f"{prefix}:{session_id}:title:default")],
+        [InlineKeyboardButton("✏️ 自訂名稱", callback_data=f"{prefix}:{session_id}:title:custom")],
+    ]
+    if back_cb:
+        rows.append([InlineKeyboardButton("⬅️ 返回上一步", callback_data=back_cb)])
+    return InlineKeyboardMarkup(rows)
+
+
+def _default_pack_title_for_session(sess: UserSession, target: str) -> str:
+    data = sess.data
+    if sess.kind == "tg_pack":
+        if data.get("standalone_sticker"):
+            return emoji_uploader.build_title(data.get("title") or "Custom")
+        title = data.get("title") or "Sticker Pack"
+        if target == "emoji":
+            return emoji_uploader.build_title(title)
+        return title.strip() or "Sticker Pack"
+    if sess.kind == "threads":
+        op_username = data.get("op_username") or "threads"
+        base = f"@{op_username} Threads"
+    elif sess.kind == "upload":
+        base = data.get("title") or "Custom"
+    elif sess.kind == "line":
+        kind = data.get("kind", "sticker")
+        base = data.get("title") or ("LINE Emoji" if kind == "emoji" else "LINE Stickers")
+    else:
+        base = data.get("title") or "Custom"
+
+    if target == "tg_sticker":
+        return emoji_uploader.build_title(base, tag=" Stickers")
+    if target == "tg_emoji":
+        return emoji_uploader.build_title(base, tag=" Emoji")
+    return (base or "Sticker Pack").strip()
+
+
+def _session_summary_before_title(sess: UserSession, target: str) -> str:
+    data = sess.data
+    if sess.kind == "tg_pack":
+        if data.get("standalone_sticker"):
+            return (
+                "🎨 <b>獨立貼圖轉換（Custom Emoji）</b>\n"
+                f"<b>目標格式：</b>{TG_TARGET_LABELS.get(target, target)}"
+            )
+        title = html.escape(data.get("title") or "Sticker Pack")
+        set_name = html.escape(data.get("set_name") or "")
+        total = int(data.get("total") or 0)
+        sel = data.get("selected_indices")
+        count_line = f"{len(sel)} / {total} 張（已自選）" if sel else f"{total} 張"
+        return (
+            "📦 <b>貼圖套件資料</b>\n\n"
+            f"<b>原套件：</b>{title}（<code>{set_name}</code>）\n"
+            f"<b>轉換張數：</b>{count_line}\n"
+            f"<b>輸出目標：</b>{TG_TARGET_LABELS.get(target, target)}"
+        )
+    if sess.kind == "threads":
+        lines = [build_threads_summary_html(data)]
+        if data.get("image_count", 0) > 0:
+            if data.get("split_sheets"):
+                lines.append("<b>合集切割：</b>✂️ 自動切割成多張")
+            else:
+                bg_mode = data.get("bg_mode", "local")
+                lines.append(f"<b>去背模式：</b>{BG_MODE_LABELS.get(bg_mode, bg_mode)}")
+            anim_mode = data.get("anim_mode", "static")
+            lines.append(f"<b>動態效果：</b>{ANIM_MODE_LABELS.get(anim_mode, anim_mode)}")
+        lines.append(f"<b>輸出目標：</b>{OUT_TARGET_LABELS.get(target, target)}")
+        return "\n".join(lines)
+    if sess.kind == "upload":
+        split_mode = data.get("split_mode", "no")
+        bg_mode = data.get("bg_mode", "local")
+        anim_mode = data.get("anim_mode", "static")
+        lines = [
+            build_upload_summary_html(data),
+            f"<b>切割設定：</b>{SPLIT_MODE_LABELS.get(split_mode, split_mode)}",
+        ]
+        if split_mode != "yes":
+            lines.append(f"<b>去背模式：</b>{BG_MODE_LABELS.get(bg_mode, bg_mode)}")
+        lines.append(f"<b>動態效果：</b>{ANIM_MODE_LABELS.get(anim_mode, anim_mode)}")
+        lines.append(f"<b>輸出目標：</b>{OUT_TARGET_LABELS.get(target, target)}")
+        return "\n".join(lines)
+    if sess.kind == "line":
+        lines = [build_line_summary_html(data)]
+        if not data.get("has_animation", False):
+            anim_mode = data.get("anim_mode", "static")
+            lines.append(f"<b>動態效果：</b>{ANIM_MODE_LABELS.get(anim_mode, anim_mode)}")
+        lines.append(f"<b>輸出目標：</b>{OUT_TARGET_LABELS.get(target, target)}")
+        return "\n".join(lines)
+    return f"<b>輸出目標：</b>{OUT_TARGET_LABELS.get(target, target)}"
+
+
+def _build_title_confirm_message(
+    sess: UserSession, prefix: str, target: str, back_cb: str | None
+) -> tuple[str, InlineKeyboardMarkup]:
+    info_block = _session_summary_before_title(sess, target)
+    default_title = _default_pack_title_for_session(sess, target)
+    text = (
+        f"{info_block}\n\n"
+        f"🏷️ <b>預設貼圖包名稱：</b><code>{html.escape(default_title)}</code>\n\n"
+        "👇 <b>要直接用預設名稱定自訂新名？</b>"
+    )
+    return text, build_title_choice_keyboard(prefix, sess.session_id, back_cb=back_cb)
+
+
+def _build_custom_title_prompt_message(
+    sess: UserSession, prefix: str, target: str, back_cb: str | None
+) -> tuple[str, InlineKeyboardMarkup]:
+    info_block = _session_summary_before_title(sess, target)
+    default_title = _default_pack_title_for_session(sess, target)
+    rows = [
+        [InlineKeyboardButton("✅ 用預設名直接整", callback_data=f"{prefix}:{sess.session_id}:title:default")]
+    ]
+    if back_cb:
+        rows.append([InlineKeyboardButton("⬅️ 返回上一步", callback_data=back_cb)])
+    text = (
+        f"{info_block}\n\n"
+        f"🏷️ <b>預設名稱：</b><code>{html.escape(default_title)}</code>\n\n"
+        f"✏️ {CUSTOM_TITLE_PROMPT_TEXT}"
+    )
+    return text, InlineKeyboardMarkup(rows)
+
+
 def build_threads_summary_html(data: dict[str, Any]) -> str:
     op = html.escape(data.get("op_username") or "threads")
     total = data.get("total_count", 0)
@@ -483,7 +658,7 @@ async def prompt_tg_pack_target(
     message = update.effective_message
     user = update.effective_user
     user_id = user.id if user else 0
-    SESSIONS.clear_pending_selections(user_id)
+    SESSIONS.clear_pending_inputs(user_id)
     status = await message.reply_text("🔍 讀取緊貼圖套件資料，請稍候…")
 
     try:
@@ -509,6 +684,8 @@ async def prompt_tg_pack_target(
             "total": total,
             "selected_indices": None,
             "awaiting_selection": False,
+            "awaiting_title": False,
+            "custom_title": None,
         },
     )
     summary = build_set_summary(sticker_set)
@@ -539,6 +716,7 @@ async def convert_and_upload(
     source_name: str,
     source_title: str,
     header: str = "",
+    custom_title: str | None = None,
 ) -> None:
     """完整流程：逐張下載 → 轉檔 → 上傳 Custom Emoji；完成後回覆 addemoji 連結並清理暫存。"""
     user = update.effective_user
@@ -563,11 +741,16 @@ async def convert_and_upload(
             with tempfile.TemporaryDirectory(prefix="tg_emoji_") as tmp_dir:
                 job_dir = Path(tmp_dir)
                 bot_username = (await context.bot.get_me()).username
+                pack_title = (
+                    custom_title
+                    if custom_title
+                    else emoji_uploader.build_title(source_title)
+                )
                 uploader = emoji_uploader.EmojiUploader(
                     context.bot,
                     user_id=user.id,
                     set_name=emoji_uploader.generate_set_name(source_name, bot_username),
-                    title=emoji_uploader.build_title(source_title),
+                    title=pack_title,
                     sticker_type="custom_emoji",
                 )
                 await progress.update(f"⚙️ 準備開始處理 {total} 張…", force=True)
@@ -644,6 +827,7 @@ async def convert_tg_pack_to_whatsapp(
     status: Message,
     sticker_set: StickerSet,
     stickers_override: list[Sticker] | None = None,
+    custom_title: str | None = None,
 ) -> None:
     """將 TG 貼圖套件逐張轉成 WhatsApp .wastickers 並直接傳送俾用戶。"""
     if context.user_data.get("busy"):
@@ -656,7 +840,10 @@ async def convert_tg_pack_to_whatsapp(
 
     stickers = list(stickers_override) if stickers_override is not None else list(sticker_set.stickers)
     total = len(stickers)
+    pack_base_title = (custom_title or "").strip() or sticker_set.title
     header = build_set_summary(sticker_set)
+    if custom_title:
+        header += f"\n<b>自訂套件名稱：</b>{html.escape(pack_base_title)}"
     if stickers_override is not None and total != len(sticker_set.stickers):
         header += f"\n\n✂️ <b>已自選保留：</b>{total} / {len(sticker_set.stickers)} 張"
     progress = ProgressMessage(status, header)
@@ -738,7 +925,7 @@ async def convert_tg_pack_to_whatsapp(
                     wa_converter.build_wastickers_packs,
                     wa_files,
                     out_dir,
-                    sticker_set.title,
+                    pack_base_title,
                     author_name,
                     tray_src,
                     True,
@@ -770,6 +957,7 @@ async def convert_tg_pack_to_whatsapp(
                 summary_lines = [
                     "🎉 <b>WhatsApp (.wastickers) 轉換完成！</b>",
                     "",
+                    f"<b>標題：</b>{html.escape(pack_base_title)}",
                     f"📦 <b>已發送套件：</b>{len(packs)} 個",
                     f"✅ <b>成功轉換：</b>{len(wa_files)} 張｜❌ <b>失敗：</b>{len(failures)} 張",
                 ]
@@ -803,7 +991,7 @@ async def handle_threads_url(
     message = update.effective_message
     user = update.effective_user
     user_id = user.id if user else 0
-    SESSIONS.clear_pending_selections(user_id)
+    SESSIONS.clear_pending_inputs(user_id)
     status = await message.reply_text("🔍 讀取緊 Threads 公開帖文媒體，請稍候…")
 
     # 懶載入 Threads 爬蟲模組
@@ -1086,7 +1274,7 @@ async def send_tg_pack_contact_sheets(
                     gc_interval=10,
                 )
 
-        SESSIONS.clear_pending_selections(sess.user_id)
+        SESSIONS.clear_pending_inputs(sess.user_id)
         sess.data["awaiting_selection"] = True
         warn_line = (
             f"\n⚠️ 其中 {stats.failed_items} 張縮圖讀取逾時／失敗，已改用灰色「?」佔位格（仍然可正常自選編號）。"
@@ -1301,7 +1489,7 @@ async def send_threads_contact_sheets(
                         )
                         failed_items = stats.failed_items
 
-        SESSIONS.clear_pending_selections(sess.user_id)
+        SESSIONS.clear_pending_inputs(sess.user_id)
         sess.data["awaiting_selection"] = True
         total_shown = len(data.get("sheet_boxes") or []) if scope == "sheet" else len(data.get("items", []))
         warn_line = (
@@ -1412,7 +1600,7 @@ async def send_upload_sheet_contact_sheets(
                 finally:
                     src_path.unlink(missing_ok=True)
 
-        SESSIONS.clear_pending_selections(sess.user_id)
+        SESSIONS.clear_pending_inputs(sess.user_id)
         sess.data["awaiting_selection"] = True
         warn_line = (
             f"\n⚠️ 其中 {builder.failed_count} 格製作失敗，已改用灰色「?」佔位格（仍然可正常自選編號）。"
@@ -1552,6 +1740,8 @@ async def run_threads_conversion(
 
         sheet_splitter = _sheet_splitter
 
+    custom_title = (data.get("custom_title") or "").strip() or None
+
     extra_lines = []
     if data.get("image_count", 0) > 0:
         if split_sheets:
@@ -1560,6 +1750,8 @@ async def run_threads_conversion(
             extra_lines.append(f"<b>去背模式：</b>{BG_MODE_LABELS.get(bg_mode, bg_mode)}")
         extra_lines.append(f"<b>動態效果：</b>{ANIM_MODE_LABELS.get(anim_mode, anim_mode)}")
     extra_lines.append(f"<b>輸出目標：</b>{OUT_TARGET_LABELS.get(target, target)}")
+    if custom_title:
+        extra_lines.append(f"<b>套件名稱：</b>{html.escape(custom_title)}")
 
     header = f"{build_threads_summary_html(data)}\n" + "\n".join(extra_lines)
     progress = ProgressMessage(status, header)
@@ -1583,6 +1775,7 @@ async def run_threads_conversion(
                 bot_username = (await context.bot.get_me()).username or "StickerBot"
                 base_title = f"@{op_username} Threads"
                 base_name = f"th_{op_username}_{shortcode}"
+                wa_base_title = custom_title or base_title
 
                 tg_uploader: emoji_uploader.EmojiUploader | None = None
                 if need_tg_sticker:
@@ -1590,7 +1783,7 @@ async def run_threads_conversion(
                         context.bot,
                         user_id=user.id,
                         set_name=emoji_uploader.generate_set_name(base_name, bot_username),
-                        title=emoji_uploader.build_title(base_title, tag=" Stickers"),
+                        title=custom_title or emoji_uploader.build_title(base_title, tag=" Stickers"),
                         sticker_type="regular",
                     )
                 elif need_tg_emoji:
@@ -1598,7 +1791,7 @@ async def run_threads_conversion(
                         context.bot,
                         user_id=user.id,
                         set_name=emoji_uploader.generate_set_name(base_name, bot_username),
-                        title=emoji_uploader.build_title(base_title, tag=" Emoji"),
+                        title=custom_title or emoji_uploader.build_title(base_title, tag=" Emoji"),
                         sticker_type="custom_emoji",
                     )
 
@@ -1799,7 +1992,7 @@ async def run_threads_conversion(
                         wa_converter.build_wastickers_packs,
                         wa_files,
                         out_dir,
-                        base_title,
+                        wa_base_title,
                         f"@{op_username}",
                         None,
                         True,
@@ -1828,6 +2021,8 @@ async def run_threads_conversion(
 
                 # 最終總結報告
                 lines = ["🎉 <b>Threads 貼圖轉換完成！</b>", ""]
+                if custom_title:
+                    lines.append(f"<b>標題：</b>{html.escape(custom_title)}")
                 if tg_uploader is not None:
                     if tg_uploader.created:
                         label = "Custom Emoji" if need_tg_emoji else "TG Sticker Pack"
@@ -1901,6 +2096,8 @@ async def run_upload_conversion(
     bg_mode = data.get("bg_mode", "local")
     anim_mode = data.get("anim_mode", "static")
     raw_title = data.get("title") or "Custom"
+    custom_title = (data.get("custom_title") or "").strip() or None
+    wa_base_title = custom_title or raw_title
 
     sheet_splitter = None
     if split_mode == "yes":
@@ -1917,6 +2114,8 @@ async def run_upload_conversion(
         summary_lines.append(f"<b>去背模式：</b>{BG_MODE_LABELS.get(bg_mode, bg_mode)}")
     summary_lines.append(f"<b>動態效果：</b>{ANIM_MODE_LABELS.get(anim_mode, anim_mode)}")
     summary_lines.append(f"<b>輸出目標：</b>{OUT_TARGET_LABELS.get(target, target)}")
+    if custom_title:
+        summary_lines.append(f"<b>套件名稱：</b>{html.escape(custom_title)}")
 
     progress = ProgressMessage(status, "\n".join(summary_lines))
     failures: list[str] = []
@@ -1949,7 +2148,7 @@ async def run_upload_conversion(
                         context.bot,
                         user_id=user.id,
                         set_name=emoji_uploader.generate_set_name(base_name, bot_username),
-                        title=emoji_uploader.build_title(raw_title, tag=" Stickers"),
+                        title=custom_title or emoji_uploader.build_title(raw_title, tag=" Stickers"),
                         sticker_type="regular",
                     )
                 elif need_tg_emoji:
@@ -1957,7 +2156,7 @@ async def run_upload_conversion(
                         context.bot,
                         user_id=user.id,
                         set_name=emoji_uploader.generate_set_name(base_name, bot_username),
-                        title=emoji_uploader.build_title(raw_title, tag=" Emoji"),
+                        title=custom_title or emoji_uploader.build_title(raw_title, tag=" Emoji"),
                         sticker_type="custom_emoji",
                     )
 
@@ -2078,7 +2277,7 @@ async def run_upload_conversion(
                         wa_converter.build_wastickers_packs,
                         wa_files,
                         out_dir,
-                        raw_title,
+                        wa_base_title,
                         bot_username,
                         None,
                         True,
@@ -2106,6 +2305,8 @@ async def run_upload_conversion(
                         gc.collect()
 
                 lines = ["🎉 <b>圖片貼圖轉換完成！</b>", ""]
+                if custom_title:
+                    lines.append(f"<b>標題：</b>{html.escape(custom_title)}")
                 if tg_uploader is not None:
                     if tg_uploader.created:
                         label = "Custom Emoji" if need_tg_emoji else "TG Sticker Pack"
@@ -2179,7 +2380,7 @@ async def handle_line_url(
     message = update.effective_message
     user = update.effective_user
     user_id = user.id if user else 0
-    SESSIONS.clear_pending_selections(user_id)
+    SESSIONS.clear_pending_inputs(user_id)
     status = await message.reply_text("🔍 讀取緊 LINE 貼圖／表情貼資料，請稍候…")
 
     from modules import line_scraper  # 懶載入
@@ -2341,7 +2542,7 @@ async def send_line_contact_sheets(
                         gc_interval=10,
                     )
 
-        SESSIONS.clear_pending_selections(sess.user_id)
+        SESSIONS.clear_pending_inputs(sess.user_id)
         sess.data["awaiting_selection"] = True
         warn_line = (
             f"\n⚠️ 其中 {stats.failed_items} 個項目下載逾時／失敗，已改用灰色「?」佔位格（仍然可正常自選編號）。"
@@ -2400,6 +2601,8 @@ async def run_line_conversion(
     kind = data.get("kind", "sticker")
     product_id = data.get("product_id") or "pack"
     raw_title = data.get("title") or ("LINE Emoji" if kind == "emoji" else "LINE Stickers")
+    custom_title = (data.get("custom_title") or "").strip() or None
+    wa_base_title = custom_title or raw_title
     has_animation = bool(data.get("has_animation", False))
     anim_mode = data.get("anim_mode", "static")
 
@@ -2407,6 +2610,8 @@ async def run_line_conversion(
     if not has_animation:
         extra_lines.append(f"<b>動態效果：</b>{ANIM_MODE_LABELS.get(anim_mode, anim_mode)}")
     extra_lines.append(f"<b>輸出目標：</b>{OUT_TARGET_LABELS.get(target, target)}")
+    if custom_title:
+        extra_lines.append(f"<b>套件名稱：</b>{html.escape(custom_title)}")
 
     header = f"{build_line_summary_html(data)}\n" + "\n".join(extra_lines)
     progress = ProgressMessage(status, header)
@@ -2435,7 +2640,7 @@ async def run_line_conversion(
                         context.bot,
                         user_id=user.id,
                         set_name=emoji_uploader.generate_set_name(base_name, bot_username),
-                        title=emoji_uploader.build_title(raw_title, tag=" Stickers"),
+                        title=custom_title or emoji_uploader.build_title(raw_title, tag=" Stickers"),
                         sticker_type="regular",
                     )
                 elif need_tg_emoji:
@@ -2443,7 +2648,7 @@ async def run_line_conversion(
                         context.bot,
                         user_id=user.id,
                         set_name=emoji_uploader.generate_set_name(base_name, bot_username),
-                        title=emoji_uploader.build_title(raw_title, tag=" Emoji"),
+                        title=custom_title or emoji_uploader.build_title(raw_title, tag=" Emoji"),
                         sticker_type="custom_emoji",
                     )
 
@@ -2561,7 +2766,7 @@ async def run_line_conversion(
                         wa_converter.build_wastickers_packs,
                         wa_files,
                         out_dir,
-                        raw_title,
+                        wa_base_title,
                         "LINE",
                         None,
                         True,
@@ -2589,6 +2794,8 @@ async def run_line_conversion(
                         gc.collect()
 
                 lines = ["🎉 <b>LINE 貼圖轉換完成！</b>", ""]
+                if custom_title:
+                    lines.append(f"<b>標題：</b>{html.escape(custom_title)}")
                 if tg_uploader is not None:
                     if tg_uploader.created:
                         label = "Custom Emoji" if need_tg_emoji else "TG Sticker Pack"
@@ -2688,6 +2895,117 @@ def _threads_next_prompt_after_items(
     )
 
 
+async def _execute_tg_pack_conversion(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    status: Message,
+    sess: UserSession,
+) -> None:
+    """執行 TG Pack / 獨立 Sticker 轉換流程（支援預設或自訂套件名稱）。"""
+    if sess.data.get("started"):
+        return
+    if context.user_data.get("busy"):
+        await _safe_edit_status(status, "⏳ 你上一個任務仲處理緊，請等佢完成先再試。")
+        return
+
+    sess.data["started"] = True
+    sess.data["awaiting_title"] = False
+    sess.data["awaiting_selection"] = False
+    SESSIONS.delete(sess.session_id)
+
+    custom_title = (sess.data.get("custom_title") or "").strip() or None
+    standalone = sess.data.get("standalone_sticker")
+    if standalone is not None:
+        await convert_and_upload(
+            update,
+            context,
+            status,
+            stickers=[standalone],
+            source_name=sess.data.get("source_name") or "sticker",
+            source_title=sess.data.get("title") or "Custom",
+            header=f"<b>套件名稱：</b>{html.escape(custom_title)}" if custom_title else "",
+            custom_title=custom_title,
+        )
+        return
+
+    target = sess.data.get("target") or "emoji"
+    set_name = sess.data["set_name"]
+    try:
+        sticker_set = await context.bot.get_sticker_set(set_name)
+    except TelegramError as e:
+        await _safe_edit_status(status, f"⚠️ 讀取貼圖套件失敗：{e}")
+        return
+
+    all_stickers = list(sticker_set.stickers)
+    selected_indices = sess.data.get("selected_indices")
+    if selected_indices:
+        chosen = [
+            all_stickers[i - 1]
+            for i in selected_indices
+            if 1 <= i <= len(all_stickers)
+        ]
+    else:
+        chosen = all_stickers
+    if not chosen:
+        await _safe_edit_status(status, "⚠️ 冇可轉換嘅貼圖，請重新傳送套件。")
+        return
+
+    if target == "emoji":
+        header = build_set_summary(sticker_set)
+        if custom_title:
+            header += f"\n<b>自訂套件名稱：</b>{html.escape(custom_title)}"
+        if selected_indices and len(chosen) != len(all_stickers):
+            header += f"\n\n✂️ <b>已自選保留：</b>{len(chosen)} / {len(all_stickers)} 張"
+        await convert_and_upload(
+            update,
+            context,
+            status,
+            stickers=chosen,
+            source_name=sticker_set.name,
+            source_title=sticker_set.title,
+            header=header,
+            custom_title=custom_title,
+        )
+    else:
+        await convert_tg_pack_to_whatsapp(
+            update,
+            context,
+            status,
+            sticker_set,
+            stickers_override=chosen if selected_indices else None,
+            custom_title=custom_title,
+        )
+
+
+async def _start_session_conversion(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    status: Message,
+    sess: UserSession,
+) -> None:
+    """按 session 類型分派轉換任務，防止重複啟動。"""
+    if sess.data.get("started"):
+        return
+    if context.user_data.get("busy"):
+        await _safe_edit_status(status, "⏳ 你上一個任務仲處理緊，請等佢完成先再試。")
+        return
+
+    if sess.kind == "tg_pack":
+        await _execute_tg_pack_conversion(update, context, status, sess)
+        return
+
+    target = sess.data.get("target") or "tg_emoji"
+    sess.data["started"] = True
+    sess.data["awaiting_title"] = False
+    sess.data["awaiting_selection"] = False
+    if sess.kind == "threads":
+        await run_threads_conversion(update, context, status, sess, target)
+    elif sess.kind == "upload":
+        await run_upload_conversion(update, context, status, sess, target)
+    elif sess.kind == "line":
+        await run_line_conversion(update, context, status, sess, target)
+
+
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not query or not query.data:
@@ -2705,7 +3023,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.answer("⏱ 呢個選項已經過期（超過 15 分鐘），請重新傳送連結或貼圖。", show_alert=True)
         return
 
-    # --- Feature 1: TG Sticker Pack 目標選擇（支援編號預覽圖篩選） ---
+    # --- Feature 1: TG Sticker Pack 目標選擇（支援編號預覽圖篩選 + 自訂名稱） ---
     if prefix == "tg" and sess.kind == "tg_pack":
         action = parts[2]
         if action == "sel" and len(parts) >= 4:
@@ -2721,6 +3039,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 await query.answer()
                 sess.data["selected_indices"] = None
                 sess.data["awaiting_selection"] = False
+                sess.data["awaiting_title"] = False
                 set_name = sess.data["set_name"]
                 try:
                     sticker_set = await context.bot.get_sticker_set(set_name)
@@ -2743,6 +3062,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if action == "back_sel":
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             set_name = sess.data["set_name"]
             try:
                 sticker_set = await context.bot.get_sticker_set(set_name)
@@ -2761,56 +3081,79 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
 
         if action in ("emoji", "wa"):
+            await query.answer()
+            sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
+            sess.data["custom_title"] = None
+            sess.data["target"] = action
+            msg_text, markup = _build_title_confirm_message(
+                sess, "tg", action, back_cb=f"tg:{sid}:back_out"
+            )
+            await query.message.edit_text(
+                msg_text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=markup,
+            )
+            return
+
+        if action == "back_out":
+            await query.answer()
+            sess.data["awaiting_title"] = False
+            set_name = sess.data.get("set_name") or ""
+            try:
+                sticker_set = await context.bot.get_sticker_set(set_name)
+                summary_html = build_set_summary(sticker_set)
+                total = len(sticker_set.stickers)
+                sess.data["total"] = total
+            except TelegramError:
+                summary_html = f"📦 <b>原套件：</b>{html.escape(sess.data.get('title') or set_name)}"
+                total = int(sess.data.get("total") or 0)
+            sel = sess.data.get("selected_indices")
+            if sel:
+                note = f"✅ <b>已自選保留 {len(sel)} / {total} 張，請選擇目標格式：</b>"
+            else:
+                note = "👇 <b>請選擇想轉換嘅目標格式：</b>"
+            await query.message.edit_text(
+                f"{summary_html}\n\n{note}",
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=build_tg_target_keyboard(
+                    sid, back_cb=f"tg:{sid}:back_sel" if total > 1 else None
+                ),
+            )
+            return
+
+        if action == "title" and len(parts) >= 4:
+            mode = parts[3]
+            if sess.data.get("started"):
+                await query.answer("⏳ 已經開始處理緊。", show_alert=False)
+                return
             if context.user_data.get("busy"):
                 await query.answer("⏳ 你仲有任務處理緊，請稍候。", show_alert=True)
                 return
-            await query.answer()
-            sess.data["awaiting_selection"] = False
-            SESSIONS.delete(sid)
-
-            set_name = sess.data["set_name"]
-            try:
-                sticker_set = await context.bot.get_sticker_set(set_name)
-            except TelegramError as e:
-                await query.message.edit_text(f"⚠️ 讀取貼圖套件失敗：{e}")
+            if mode == "default":
+                await query.answer()
+                sess.data["awaiting_title"] = False
+                sess.data["custom_title"] = None
+                await _start_session_conversion(update, context, query.message, sess)
                 return
-
-            all_stickers = list(sticker_set.stickers)
-            selected_indices = sess.data.get("selected_indices")
-            if selected_indices:
-                chosen = [
-                    all_stickers[i - 1]
-                    for i in selected_indices
-                    if 1 <= i <= len(all_stickers)
-                ]
-            else:
-                chosen = all_stickers
-            if not chosen:
-                await query.message.edit_text("⚠️ 冇可轉換嘅貼圖，請重新傳送套件。")
+            if mode == "custom":
+                await query.answer()
+                SESSIONS.clear_pending_inputs(user_id)
+                sess.data["awaiting_title"] = True
+                target = sess.data.get("target") or "emoji"
+                back_cb = None if sess.data.get("standalone_sticker") else f"tg:{sid}:back_out"
+                msg_text, markup = _build_custom_title_prompt_message(
+                    sess, "tg", target, back_cb=back_cb
+                )
+                await query.message.edit_text(
+                    msg_text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=markup,
+                )
                 return
-
-            if action == "emoji":
-                header = build_set_summary(sticker_set)
-                if selected_indices and len(chosen) != len(all_stickers):
-                    header += f"\n\n✂️ <b>已自選保留：</b>{len(chosen)} / {len(all_stickers)} 張"
-                await convert_and_upload(
-                    update,
-                    context,
-                    query.message,
-                    stickers=chosen,
-                    source_name=sticker_set.name,
-                    source_title=sticker_set.title,
-                    header=header,
-                )
-            else:
-                await convert_tg_pack_to_whatsapp(
-                    update,
-                    context,
-                    query.message,
-                    sticker_set,
-                    stickers_override=chosen if selected_indices else None,
-                )
-            return
 
     # --- Feature 2: Threads 步驟式互動 ---
     if prefix == "th" and sess.kind == "threads":
@@ -2834,6 +3177,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             if choice == "all":
                 await query.answer()
                 sess.data["awaiting_selection"] = False
+                sess.data["awaiting_title"] = False
                 if scope == "sheet":
                     sess.data["sheet_boxes"] = None
                     grid_cnt = sess.data.get("grid_hint_count", 0)
@@ -2862,6 +3206,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if step == "back_sel":
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             scope = sess.data.get("selection_scope", "items")
             if scope == "sheet":
                 sess.data["sheet_boxes"] = None
@@ -2890,6 +3235,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             choice = parts[3]
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             if choice == "yes":
                 sess.data["split_sheets"] = True
                 sess.data["bg_mode"] = "local"
@@ -2952,6 +3298,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             sess.data["bg_mode"] = mode
             await query.message.edit_text(
                 f"{summary}\n"
@@ -2967,6 +3314,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             anim_mode = parts[3]
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             sess.data["anim_mode"] = anim_mode
             mode_info = (
                 "<b>合集切割：</b>✂️ 自動切割成多張"
@@ -2987,6 +3335,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if step == "back_split":
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             sess.data["selection_scope"] = "items"
             sess.data["sheet_boxes"] = None
             await query.message.edit_text(
@@ -3002,6 +3351,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if step in ("back", "back_bg"):
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             await query.message.edit_text(
                 f"{summary}\n\n<b>請選擇圖片去背模式：</b>",
                 parse_mode=ParseMode.HTML,
@@ -3015,6 +3365,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if step == "back_anim":
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             if sess.data.get("split_sheets"):
                 if sess.data.get("selection_scope") == "sheet":
                     back_cb = f"th:{sid}:back_sel"
@@ -3030,15 +3381,81 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
             return
 
+        if step == "back_out":
+            await query.answer()
+            sess.data["awaiting_title"] = False
+            if has_images:
+                mode_info = (
+                    "<b>合集切割：</b>✂️ 自動切割成多張"
+                    if sess.data.get("split_sheets")
+                    else f"<b>已選去背模式：</b>{BG_MODE_LABELS.get(sess.data.get('bg_mode', 'local'))}"
+                )
+                anim_mode = sess.data.get("anim_mode", "static")
+                await query.message.edit_text(
+                    f"{summary}\n"
+                    f"{mode_info}\n"
+                    f"<b>已選動態效果：</b>{ANIM_MODE_LABELS.get(anim_mode, anim_mode)}\n\n"
+                    "<b>步驟 3 / 3：請選擇輸出目標</b>",
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=build_output_keyboard("th", sid, back_cb=f"th:{sid}:back_anim"),
+                )
+            else:
+                await query.message.edit_text(
+                    f"{summary}\n\n<b>帖文只有影片／動態貼圖，請選擇輸出目標：</b>",
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=build_output_keyboard("th", sid, back_cb=back_items_sel),
+                )
+            return
+
         if step == "out" and len(parts) >= 4:
             target = parts[3]
+            await query.answer()
+            sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
+            sess.data["custom_title"] = None
+            sess.data["target"] = target
+            msg_text, markup = _build_title_confirm_message(
+                sess, "th", target, back_cb=f"th:{sid}:back_out"
+            )
+            await query.message.edit_text(
+                msg_text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=markup,
+            )
+            return
+
+        if step == "title" and len(parts) >= 4:
+            mode = parts[3]
+            if sess.data.get("started"):
+                await query.answer("⏳ 已經開始處理緊。", show_alert=False)
+                return
             if context.user_data.get("busy"):
                 await query.answer("⏳ 你仲有任務處理緊，請稍候。", show_alert=True)
                 return
-            sess.data["awaiting_selection"] = False
-            await query.answer()
-            await run_threads_conversion(update, context, query.message, sess, target)
-            return
+            if mode == "default":
+                await query.answer()
+                sess.data["awaiting_title"] = False
+                sess.data["custom_title"] = None
+                await _start_session_conversion(update, context, query.message, sess)
+                return
+            if mode == "custom":
+                await query.answer()
+                SESSIONS.clear_pending_inputs(user_id)
+                sess.data["awaiting_title"] = True
+                target = sess.data.get("target") or "tg_emoji"
+                msg_text, markup = _build_custom_title_prompt_message(
+                    sess, "th", target, back_cb=f"th:{sid}:back_out"
+                )
+                await query.message.edit_text(
+                    msg_text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=markup,
+                )
+                return
 
     # --- Feature A/B: 直接傳圖／合集圖互動 ---
     if prefix == "up" and sess.kind == "upload":
@@ -3057,6 +3474,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             if choice == "all":
                 await query.answer()
                 sess.data["awaiting_selection"] = False
+                sess.data["awaiting_title"] = False
                 orig_boxes = sess.data.get("orig_boxes")
                 if orig_boxes is not None:
                     sess.data["boxes"] = list(orig_boxes)
@@ -3075,6 +3493,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if step == "back_sel":
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             orig_boxes = sess.data.get("orig_boxes")
             if orig_boxes is not None:
                 sess.data["boxes"] = list(orig_boxes)
@@ -3094,6 +3513,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             choice = parts[3]
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             sess.data["split_mode"] = choice
             if choice == "yes":
                 sess.data["bg_mode"] = "local"
@@ -3149,6 +3569,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             sess.data["bg_mode"] = mode
             await query.message.edit_text(
                 f"{summary}\n"
@@ -3163,6 +3584,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             anim_mode = parts[3]
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             sess.data["anim_mode"] = anim_mode
             split_mode = sess.data.get("split_mode", "no")
             mode_line = (
@@ -3183,6 +3605,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if step == "back_split":
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             await query.message.edit_text(
                 f"{summary}\n\n<b>步驟 1：請選擇處理方式</b>",
                 parse_mode=ParseMode.HTML,
@@ -3193,6 +3616,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if step == "back_bg":
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             await query.message.edit_text(
                 f"{summary}\n\n<b>請選擇去背模式：</b>",
                 parse_mode=ParseMode.HTML,
@@ -3203,6 +3627,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if step == "back_anim":
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             if sess.data.get("split_mode") == "yes":
                 orig_or_cur = sess.data.get("orig_boxes") or sess.data.get("boxes") or []
                 back_cb = (
@@ -3219,15 +3644,71 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             )
             return
 
+        if step == "back_out":
+            await query.answer()
+            sess.data["awaiting_title"] = False
+            split_mode = sess.data.get("split_mode", "no")
+            anim_mode = sess.data.get("anim_mode", "static")
+            mode_line = (
+                "<b>切割設定：</b>✂️ 自動切割合集圖"
+                if split_mode == "yes"
+                else f"<b>已選去背模式：</b>{BG_MODE_LABELS.get(sess.data.get('bg_mode', 'local'))}"
+            )
+            await query.message.edit_text(
+                f"{summary}\n"
+                f"{mode_line}\n"
+                f"<b>已選動態效果：</b>{ANIM_MODE_LABELS.get(anim_mode, anim_mode)}\n\n"
+                "<b>最後一步：請選擇輸出目標</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_output_keyboard("up", sid, back_cb=f"up:{sid}:back_anim"),
+            )
+            return
+
         if step == "out" and len(parts) >= 4:
             target = parts[3]
+            await query.answer()
+            sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
+            sess.data["custom_title"] = None
+            sess.data["target"] = target
+            msg_text, markup = _build_title_confirm_message(
+                sess, "up", target, back_cb=f"up:{sid}:back_out"
+            )
+            await query.message.edit_text(
+                msg_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+            )
+            return
+
+        if step == "title" and len(parts) >= 4:
+            mode = parts[3]
+            if sess.data.get("started"):
+                await query.answer("⏳ 已經開始處理緊。", show_alert=False)
+                return
             if context.user_data.get("busy"):
                 await query.answer("⏳ 你仲有任務處理緊，請稍候。", show_alert=True)
                 return
-            sess.data["awaiting_selection"] = False
-            await query.answer()
-            await run_upload_conversion(update, context, query.message, sess, target)
-            return
+            if mode == "default":
+                await query.answer()
+                sess.data["awaiting_title"] = False
+                sess.data["custom_title"] = None
+                await _start_session_conversion(update, context, query.message, sess)
+                return
+            if mode == "custom":
+                await query.answer()
+                SESSIONS.clear_pending_inputs(user_id)
+                sess.data["awaiting_title"] = True
+                target = sess.data.get("target") or "tg_emoji"
+                msg_text, markup = _build_custom_title_prompt_message(
+                    sess, "up", target, back_cb=f"up:{sid}:back_out"
+                )
+                await query.message.edit_text(
+                    msg_text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                )
+                return
 
     # --- Feature F: LINE 貼圖／表情貼互動 ---
     if prefix == "ln" and sess.kind == "line":
@@ -3249,6 +3730,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             if choice == "all":
                 await query.answer()
                 sess.data["awaiting_selection"] = False
+                sess.data["awaiting_title"] = False
                 msg_text, markup = _line_next_prompt_after_items(
                     sess, f"\n\n✅ <b>已選擇全部 {items_count} 個項目！</b>"
                 )
@@ -3263,6 +3745,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if step == "back_sel":
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             await query.message.edit_text(
                 f"{summary}\n\n"
                 f"👇 <b>共有 {items_count} 個項目，你想全部轉定自選編號？</b>",
@@ -3276,6 +3759,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             anim_mode = parts[3]
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             sess.data["anim_mode"] = anim_mode
             await query.message.edit_text(
                 f"{summary}\n"
@@ -3292,6 +3776,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if step == "back_anim":
             await query.answer()
             sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
             if has_anim:
                 await query.message.edit_text(
                     f"{summary}\n\n<b>請選擇輸出目標：</b>",
@@ -3308,15 +3793,75 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 )
             return
 
+        if step == "back_out":
+            await query.answer()
+            sess.data["awaiting_title"] = False
+            if has_anim:
+                await query.message.edit_text(
+                    f"{summary}\n\n<b>偵測到動態 LINE 貼圖（APNG），請選擇輸出目標：</b>",
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=build_output_keyboard("ln", sid, back_cb=back_sel),
+                )
+            else:
+                anim_mode = sess.data.get("anim_mode", "static")
+                await query.message.edit_text(
+                    f"{summary}\n"
+                    f"<b>已選動態效果：</b>{ANIM_MODE_LABELS.get(anim_mode, anim_mode)}\n\n"
+                    "<b>最後一步：請選擇輸出目標</b>",
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=build_output_keyboard("ln", sid, back_cb=f"ln:{sid}:back_anim"),
+                )
+            return
+
         if step == "out" and len(parts) >= 4:
             target = parts[3]
+            await query.answer()
+            sess.data["awaiting_selection"] = False
+            sess.data["awaiting_title"] = False
+            sess.data["custom_title"] = None
+            sess.data["target"] = target
+            msg_text, markup = _build_title_confirm_message(
+                sess, "ln", target, back_cb=f"ln:{sid}:back_out"
+            )
+            await query.message.edit_text(
+                msg_text,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=markup,
+            )
+            return
+
+        if step == "title" and len(parts) >= 4:
+            mode = parts[3]
+            if sess.data.get("started"):
+                await query.answer("⏳ 已經開始處理緊。", show_alert=False)
+                return
             if context.user_data.get("busy"):
                 await query.answer("⏳ 你仲有任務處理緊，請稍候。", show_alert=True)
                 return
-            sess.data["awaiting_selection"] = False
-            await query.answer()
-            await run_line_conversion(update, context, query.message, sess, target)
-            return
+            if mode == "default":
+                await query.answer()
+                sess.data["awaiting_title"] = False
+                sess.data["custom_title"] = None
+                await _start_session_conversion(update, context, query.message, sess)
+                return
+            if mode == "custom":
+                await query.answer()
+                SESSIONS.clear_pending_inputs(user_id)
+                sess.data["awaiting_title"] = True
+                target = sess.data.get("target") or "tg_emoji"
+                msg_text, markup = _build_custom_title_prompt_message(
+                    sess, "ln", target, back_cb=f"ln:{sid}:back_out"
+                )
+                await query.message.edit_text(
+                    msg_text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=markup,
+                )
+                return
 
     await query.answer("無效嘅操作。", show_alert=True)
 
@@ -3336,7 +3881,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "   → 自動抓取主帖＋樓主自回串媒體，一鍵整成 TG Sticker / Custom Emoji / WhatsApp！\n\n"
         "4️⃣ 貼上 LINE 貼圖／表情貼連結（line.me/S/sticker/... 或 store.line.me/...）\n"
         "   → 自動抓取透明原圖或動態 APNG，支援靜態加動畫、TG 與 WhatsApp！\n\n"
-        "🔢 超過 1 張時可揀「出編號預覽圖自選」，直接回覆編號（如 1-29）精准篩選！\n\n"
+        "🔢 超過 1 張時可揀「出編號預覽圖自選」，直接回覆編號（如 1-29）精准篩選！\n"
+        "✏️ 建立前可自訂貼圖包名稱；亦可用 /rename 幫呢個 Bot 整嘅 TG 套件改名。\n\n"
         "輸入 /help 睇詳細說明。"
     )
 
@@ -3361,24 +3907,309 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "【功能 5：編號預覽圖精准自選】\n"
         "• 任何多於 1 張嘅來源（TG 套件 / Threads / LINE / 切割合集）都支援「🔢 出編號預覽圖自選」\n"
         "• 回覆如 1-29 或 1-15, 18, 20-29（回覆 all 全選 / cancel 取消）\n\n"
+        "【功能 6：自訂貼圖包名稱 & /rename 改名】\n"
+        "• 每個流程開始轉換前都可以揀「✅ 用預設名直接整」或「✏️ 自訂名稱」（最多 64 字）\n"
+        "• 輸入 /rename 可為本 Bot 已建立嘅 TG Sticker / Custom Emoji 套件重新命名\n"
+        "• 任何輸入步驟想中斷可輸入 cancel 或 /cancel\n\n"
         "支援格式：🎬 影片 .webm/.mp4｜✨ 向量 .tgs｜🖼 靜態／動態 PNG"
     )
 
 
+async def _extract_set_name_from_message_or_entities(
+    bot, message: Message | None, text: str
+) -> str | None:
+    """從文字連結或 Custom Emoji entity 抽出 Telegram 套件名稱。"""
+    set_name = extract_set_name(text)
+    if set_name:
+        return set_name
+    if message is None:
+        return None
+
+    entities = list(getattr(message, "entities", None) or ()) + list(
+        getattr(message, "caption_entities", None) or ()
+    )
+    custom_emoji_ids: list[str] = []
+    for ent in entities:
+        if (
+            getattr(ent, "type", None) == MessageEntity.CUSTOM_EMOJI
+            and getattr(ent, "custom_emoji_id", None)
+        ):
+            custom_emoji_ids.append(ent.custom_emoji_id)
+            break
+
+    if not custom_emoji_ids:
+        return None
+
+    try:
+        stickers = await bot.get_custom_emoji_stickers(custom_emoji_ids)
+    except TelegramError as e:
+        logger.debug("讀取 Custom Emoji 所屬套件失敗：%s", e)
+        return None
+
+    if stickers and getattr(stickers[0], "set_name", None):
+        return stickers[0].set_name
+    return None
+
+
+async def _verify_and_prompt_rename_title(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    sess: UserSession,
+    set_name: str,
+) -> None:
+    """檢查套件係咪由本 Bot 建立；若是，顯示現有名稱並要求輸入新名稱。"""
+    message = update.effective_message
+    try:
+        bot_username = (await context.bot.get_me()).username or ""
+    except TelegramError as e:
+        logger.warning("get_me 失敗：%s", e)
+        await message.reply_text("⚠️ 未能取得 Bot 資料，請稍後再試。")
+        return
+
+    if not emoji_uploader.is_owned_by_bot(set_name, bot_username):
+        bot_tag = f"@{bot_username}" if bot_username else "本 Bot"
+        await message.reply_text(
+            "⚠️ <b>無法更改呢個套件嘅名稱</b>\n\n"
+            f"Telegram API 規定只可以修改由 <b>{html.escape(bot_tag)}</b> 自己建立嘅貼圖／Emoji 套件"
+            f"（套件 ID 必須以 <code>_by_{html.escape(bot_username)}</code> 結尾）。\n\n"
+            f"檢測到套件 ID：<code>{html.escape(set_name)}</code>\n\n"
+            "請轉發另一個由本 Bot 建立嘅貼圖／Custom Emoji，或者貼上本 Bot 建立嘅套件連結（輸入 <code>cancel</code> 取消）：",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    try:
+        sticker_set = await context.bot.get_sticker_set(set_name)
+    except BadRequest as e:
+        logger.warning("get_sticker_set(%s) 失敗：%s", set_name, e)
+        await message.reply_text(
+            f"❌ 搵唔到貼圖套件「<code>{html.escape(set_name)}</code>」，請確認連結係咪正確（輸入 <code>cancel</code> 取消）。",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    except TelegramError as e:
+        logger.exception("讀取改名目標套件時發生錯誤")
+        await message.reply_text(f"⚠️ 讀取貼圖套件失敗：{html.escape(str(e))}", parse_mode=ParseMode.HTML)
+        return
+
+    sess.data["set_name"] = sticker_set.name
+    sess.data["old_title"] = sticker_set.title
+    sess.data["sticker_type"] = sticker_set.sticker_type
+    sess.data["rename_step"] = "awaiting_title"
+
+    await message.reply_text(
+        f"✅ <b>已確認本 Bot 套件：</b>\n"
+        f"• <b>現時名稱：</b>{html.escape(sticker_set.title)}\n"
+        f"• <b>套件 ID：</b><code>{html.escape(sticker_set.name)}</code>\n\n"
+        f"✏️ {CUSTOM_TITLE_PROMPT_TEXT}",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def rename_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/rename 指令：為本 Bot 建立嘅 TG Sticker / Custom Emoji 套件重新命名。"""
+    message = update.effective_message
+    user = update.effective_user
+    user_id = user.id if user else 0
+    SESSIONS.clear_pending_inputs(user_id)
+
+    sess = SESSIONS.create(
+        user_id=user_id,
+        kind="rename",
+        data={
+            "rename_step": "awaiting_pack",
+            "set_name": None,
+            "old_title": None,
+            "sticker_type": None,
+        },
+    )
+
+    if context.args:
+        arg_text = " ".join(context.args)
+        set_name = extract_set_name(arg_text)
+        if set_name:
+            await _verify_and_prompt_rename_title(update, context, sess, set_name)
+            return
+
+    await message.reply_text(
+        "✏️ <b>更改貼圖包名稱（/rename）</b>\n\n"
+        "請直接<b>轉發一張屬於該套件嘅貼圖或 Custom Emoji</b>，或者<b>貼上套件連結</b>：\n"
+        "• <code>https://t.me/addstickers/...</code>\n"
+        "• <code>https://t.me/addemoji/...</code>\n\n"
+        "ℹ️ Telegram 只允許修改由<b>本 Bot 建立</b>嘅套件名稱（輸入 <code>cancel</code> 取消）。",
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
+
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/cancel 指令：取消目前等待回覆嘅篩選／改名／自訂名稱步驟。"""
+    user = update.effective_user
+    SESSIONS.clear_pending_inputs(user.id if user else 0)
+    await update.effective_message.reply_text("❌ 已取消目前進行中嘅輸入步驟。")
+
+
+async def _handle_rename_text(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    sess: UserSession,
+    text: str,
+) -> None:
+    message = update.effective_message
+    if text.strip().lower() == "cancel":
+        SESSIONS.delete(sess.session_id)
+        await message.reply_text("❌ 已取消更改套件名稱。")
+        return
+
+    step = sess.data.get("rename_step")
+    if step == "awaiting_pack":
+        set_name = await _extract_set_name_from_message_or_entities(
+            context.bot, message, text
+        )
+        if not set_name:
+            await message.reply_text(
+                "🤔 請轉發一張該套件嘅 Sticker / Custom Emoji，或貼上 "
+                "<code>t.me/addstickers/...</code> / <code>t.me/addemoji/...</code> 連結"
+                "（輸入 <code>cancel</code> 取消）。",
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+            return
+        await _verify_and_prompt_rename_title(update, context, sess, set_name)
+        return
+
+    if step == "awaiting_title":
+        try:
+            val = emoji_uploader.validate_pack_title(text, truncate=True)
+        except emoji_uploader.TitleValidationError as e:
+            await message.reply_text(
+                f"⚠️ {html.escape(str(e))}\n\n{CUSTOM_TITLE_PROMPT_TEXT}",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        set_name = sess.data.get("set_name") or ""
+        old_title = sess.data.get("old_title") or ""
+        sticker_type = sess.data.get("sticker_type") or "regular"
+        try:
+            await emoji_uploader.call_with_retry(
+                context.bot.set_sticker_set_title,
+                name=set_name,
+                title=val.title,
+            )
+        except BadRequest as e:
+            logger.warning("set_sticker_set_title(%s) 失敗：%s", set_name, e)
+            await message.reply_text(
+                f"❌ 更改套件名稱失敗：{html.escape(str(e))}\n\n請確認名稱符合規定或輸入 <code>cancel</code> 取消。",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        except TelegramError as e:
+            logger.exception("set_sticker_set_title(%s) Telegram API 錯誤", set_name)
+            await message.reply_text(
+                f"⚠️ Telegram API 發生錯誤：{html.escape(str(e))}",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        SESSIONS.delete(sess.session_id)
+        link = (
+            emoji_uploader.emoji_link(set_name)
+            if sticker_type == "custom_emoji"
+            else emoji_uploader.sticker_link(set_name)
+        )
+        trunc_note = "\n⚠️ <i>輸入超過 64 字，已自動截短至 64 字。</i>" if val.truncated else ""
+        await message.reply_text(
+            "🎉 <b>貼圖包名稱已更新！</b>\n\n"
+            f"• <b>舊名稱：</b>{html.escape(old_title)}\n"
+            f"• <b>新名稱：</b>{html.escape(val.title)}{trunc_note}\n\n"
+            f'🔗 <a href="{link}">{link}</a>',
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+
+
+async def _handle_custom_title_reply(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    sess: UserSession,
+    text: str,
+) -> None:
+    message = update.effective_message
+    if text.strip().lower() == "cancel":
+        sess.data["awaiting_title"] = False
+        SESSIONS.delete(sess.session_id)
+        await message.reply_text("❌ 已取消今次轉換。需要時可以重新傳送貼圖、圖片或連結。")
+        return
+
+    try:
+        val = emoji_uploader.validate_pack_title(text, truncate=True)
+    except emoji_uploader.TitleValidationError as e:
+        await message.reply_text(
+            f"⚠️ {html.escape(str(e))}\n\n{CUSTOM_TITLE_PROMPT_TEXT}",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if context.user_data.get("busy"):
+        await message.reply_text("⏳ 你上一個任務仲處理緊，請等佢完成先再試。")
+        return
+
+    sess.data["custom_title"] = val.title
+    sess.data["awaiting_title"] = False
+    trunc_note = "（已自動截短至 64 字）" if val.truncated else ""
+    status = await message.reply_text(
+        f"✅ 已設定貼圖包名稱：<b>{html.escape(val.title)}</b>{trunc_note}\n⏳ 準備開始轉換…",
+        parse_mode=ParseMode.HTML,
+    )
+    await _start_session_conversion(update, context, status, sess)
+
+
 async def on_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    sticker = update.effective_message.sticker
+    message = update.effective_message
+    sticker = message.sticker
+    user = update.effective_user
+    user_id = user.id if user else 0
+
+    pending_rename = SESSIONS.get_pending_rename(user_id)
+    if pending_rename and pending_rename.data.get("rename_step") == "awaiting_pack":
+        if not sticker.set_name:
+            await message.reply_text(
+                "⚠️ 呢張 Sticker 唔屬於任何貼圖套件。\n"
+                "請轉發屬於該套件嘅貼圖／Custom Emoji，或者直接貼上連結（輸入 <code>cancel</code> 取消）：",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        await _verify_and_prompt_rename_title(
+            update, context, pending_rename, sticker.set_name
+        )
+        return
+
     if not sticker.set_name:
         # 獨立貼圖（唔屬於任何套件）
-        status = await update.effective_message.reply_text(
-            "ℹ️ 呢張 Sticker 唔屬於任何貼圖套件，會單獨轉做 1 張 Custom Emoji。"
+        SESSIONS.clear_pending_inputs(user_id)
+        sess = SESSIONS.create(
+            user_id=user_id,
+            kind="tg_pack",
+            data={
+                "standalone_sticker": sticker,
+                "source_name": "sticker",
+                "title": "Custom",
+                "total": 1,
+                "target": "emoji",
+                "awaiting_selection": False,
+                "awaiting_title": False,
+                "custom_title": None,
+            },
         )
-        await convert_and_upload(
-            update,
-            context,
-            status,
-            stickers=[sticker],
-            source_name="sticker",
-            source_title="Custom",
+        msg_text, markup = _build_title_confirm_message(
+            sess, "tg", "emoji", back_cb=None
+        )
+        await message.reply_text(
+            "ℹ️ 呢張 Sticker 唔屬於任何貼圖套件，會單獨轉做 1 張 Custom Emoji。\n\n"
+            f"{msg_text}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
         )
         return
     await prompt_tg_pack_target(update, context, sticker.set_name)
@@ -3424,7 +4255,7 @@ async def on_image_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         gc.collect()
 
     user_id = user.id if user else 0
-    SESSIONS.clear_pending_selections(user_id)
+    SESSIONS.clear_pending_inputs(user_id)
     boxes_raw = [[b.x0, b.y0, b.x1, b.y1] for b in det.boxes]
     sess_data = {
         "file_id": file_id,
@@ -3604,6 +4435,18 @@ async def _handle_selection_reply(
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = update.effective_message.text or ""
+    user = update.effective_user
+    user_id = user.id if user else 0
+
+    pending_rename = SESSIONS.get_pending_rename(user_id)
+    if pending_rename:
+        await _handle_rename_text(update, context, pending_rename, text)
+        return
+
+    pending_title = SESSIONS.get_pending_title(user_id)
+    if pending_title:
+        await _handle_custom_title_reply(update, context, pending_title, text)
+        return
 
     set_name = extract_set_name(text)
     if set_name:
@@ -3620,8 +4463,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await handle_line_url(update, context, line_url)
         return
 
-    user = update.effective_user
-    pending = SESSIONS.get_pending_selection(user.id if user else 0)
+    pending = SESSIONS.get_pending_selection(user_id)
     if pending:
         await _handle_selection_reply(update, context, pending, text)
         return
@@ -3632,7 +4474,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• 轉發一張 Sticker 或貼上 https://t.me/addstickers/xxx\n"
         "• 直接傳送圖片／合集貼圖給我自動切割及製作動態貼圖\n"
         "• 貼上公開嘅 Threads 帖文連結（threads.net / threads.com）\n"
-        "• 貼上 LINE 貼圖／表情貼連結（line.me / store.line.me）"
+        "• 貼上 LINE 貼圖／表情貼連結（line.me / store.line.me）\n"
+        "• 輸入 /rename 為呢個 Bot 建立嘅 TG 套件改名"
     )
 
 
@@ -3693,6 +4536,8 @@ def main() -> None:
 
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("rename", rename_cmd))
+    app.add_handler(CommandHandler("cancel", cancel_cmd))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.Sticker.ALL, on_sticker))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_image_upload))

@@ -17,6 +17,7 @@ import gc
 import io
 import json
 import logging
+import re
 import shutil
 import subprocess
 import tempfile
@@ -486,10 +487,58 @@ def build_tray_icon(src: Path, dst: Path) -> Path:
 # ---------------------------------------------------------------------------
 # .wastickers 扁平 ZIP 打包
 # ---------------------------------------------------------------------------
-def _sanitize_filename(name: str, fallback: str = "stickers") -> str:
-    cleaned = "".join(ch if (ch.isalnum() or ch in ("_", "-", " ")) else "_" for ch in (name or ""))
-    cleaned = "_".join(cleaned.split()).strip("_")
-    return (cleaned or fallback)[:48]
+_UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]+')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """按 UTF-8 位元組上限安全截斷文字，避免切爛多字元 Unicode 或 Emoji。"""
+    if max_bytes <= 0:
+        return ""
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        ch_bytes = len(ch.encode("utf-8"))
+        if used + ch_bytes > max_bytes:
+            break
+        out.append(ch)
+        used += ch_bytes
+    return "".join(out).rstrip(" ._")
+
+
+def sanitize_filename(
+    name: str, fallback: str = "stickers", max_bytes: int = 180
+) -> str:
+    """
+    清理檔案系統唔安全嘅字元（保留中英文、Emoji、空格、括號與連字號），
+    並控制 UTF-8 位元組長度以防止超出作業系統檔名上限。
+    """
+    cleaned = (name or "").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    cleaned = _UNSAFE_FILENAME_RE.sub("_", cleaned)
+    cleaned = re.sub(r"\.{2,}", "_", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = re.sub(r"(?:_ )+|(?: _)+", "_", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip(" ._")
+    if not cleaned:
+        cleaned = fallback
+    cleaned = _truncate_utf8(cleaned, max_bytes) or fallback
+    if cleaned.upper() in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"{cleaned}_pack"
+    return cleaned
+
+
+_sanitize_filename = sanitize_filename
 
 
 def package_wastickers_zip(
@@ -551,16 +600,17 @@ def build_wastickers_packs(
       3. 若某分類只得 1–2 張且 pad_short_packs=True，自動補齊至 3 張並記錄於 padded_from
       4. 打包成 .wastickers 扁平 ZIP
     """
+    clean_base = (base_title or "").strip() or "Sticker Pack"
     static_items = [s for s in stickers if not s.is_animated]
     animated_items = [s for s in stickers if s.is_animated]
     has_both = bool(static_items and animated_items)
 
     groups: list[tuple[str, bool, list[WaStickerFile]]] = []
     if static_items:
-        label = f"{base_title} (Static)" if has_both else base_title
+        label = f"{clean_base} (Static)" if has_both else clean_base
         groups.append((label, False, static_items))
     if animated_items:
-        label = f"{base_title} (Animated)" if has_both else base_title
+        label = f"{clean_base} (Animated)" if has_both else clean_base
         groups.append((label, True, animated_items))
 
     artifacts: list[WaPackArtifact] = []
@@ -577,14 +627,16 @@ def build_wastickers_packs(
         chunks = split_into_wa_packs(working_items)
         total_parts = len(chunks)
         for part_idx, chunk in enumerate(chunks, start=1):
-            pack_title = (
-                f"{group_title} (Part {part_idx})" if total_parts > 1 else group_title
+            part_suffix = f" (Part {part_idx})" if total_parts > 1 else ""
+            pack_title = f"{group_title}{part_suffix}"
+            suffix_bytes = len(part_suffix.encode("utf-8"))
+            safe_base = sanitize_filename(
+                group_title, max_bytes=max(24, 180 - suffix_bytes)
             )
-            slug = _sanitize_filename(pack_title)
-            zip_path = output_dir / f"{slug}.wastickers"
+            zip_path = output_dir / f"{safe_base}{part_suffix}.wastickers"
             # 確保檔名唔會撞
             if zip_path.exists():
-                zip_path = output_dir / f"{slug}_{part_idx}.wastickers"
+                zip_path = output_dir / f"{safe_base}_{part_idx}{part_suffix}.wastickers"
 
             # 第一包優先用原 pack thumbnail，其餘分包用該分包第一張
             chunk_tray = tray_source if (part_idx == 1 and tray_source) else chunk[0].path

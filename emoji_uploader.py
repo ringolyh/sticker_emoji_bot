@@ -15,6 +15,7 @@ import logging
 import re
 import secrets
 import string
+from dataclasses import dataclass
 from datetime import timedelta
 
 from telegram import Bot, InputSticker
@@ -39,6 +40,63 @@ UPLOAD_TIMEOUTS = {"read_timeout": 60, "write_timeout": 60, "connect_timeout": 2
 
 class UploadError(Exception):
     """上傳 / 建立套件失敗。"""
+
+
+class TitleValidationError(ValueError):
+    """自訂貼圖包名稱無效。"""
+
+
+@dataclass(frozen=True)
+class TitleValidationResult:
+    """自訂貼圖包名稱驗證結果。"""
+
+    title: str
+    truncated: bool = False
+
+
+_CTRL_WS_RE = re.compile(r"[\r\n\t]+")
+_CTRL_OTHER_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def validate_pack_title(
+    raw: str | None,
+    *,
+    max_len: int = MAX_TITLE_LEN,
+    truncate: bool = True,
+) -> TitleValidationResult:
+    """
+    清理並驗證貼圖包標題（保留原本 Unicode / 中文 / Emoji / 符號，只清控制字元與首尾空白）：
+      - 空白或只得控制字元時拋出 TitleValidationError
+      - 超過 max_len (預設 64 字)：truncate=True 自動截斷至 max_len 並標記 truncated=True；
+        truncate=False 則直接拋出 TitleValidationError
+    """
+    text = _CTRL_WS_RE.sub(" ", raw or "")
+    text = _CTRL_OTHER_RE.sub("", text).strip()
+    if not text:
+        raise TitleValidationError("貼圖包名稱唔可以係空白，請重新輸入。")
+
+    truncated = False
+    if len(text) > max_len:
+        if not truncate:
+            raise TitleValidationError(
+                f"貼圖包名稱超過 {max_len} 字上限（目前 {len(text)} 字），請縮短後再輸入。"
+            )
+        text = text[:max_len].rstrip().rstrip("\u200d").rstrip()
+        if not text:
+            raise TitleValidationError("貼圖包名稱無效，請重新輸入。")
+        truncated = True
+
+    return TitleValidationResult(title=text, truncated=truncated)
+
+
+def is_owned_by_bot(set_name: str | None, bot_username: str | None) -> bool:
+    """檢查貼圖套件短名稱係咪由目前呢個 Bot 建立（必須以 _by_<bot_username> 結尾）。"""
+    name = (set_name or "").strip().lower()
+    bot_u = (bot_username or "").strip().lstrip("@").lower()
+    if not name or not bot_u:
+        return False
+    suffix = f"_by_{bot_u}"
+    return name.endswith(suffix) and len(name) > len(suffix)
 
 
 # ---------------------------------------------------------------------------

@@ -1604,5 +1604,367 @@ class TestLineScraper(unittest.TestCase):
             self.assertLessEqual(wa_res.size_bytes, wa_converter.WA_ANIMATED_MAX_BYTES)
 
 
+class TestCustomPackNamingAndRename(unittest.TestCase):
+    def test_title_validation_and_64_char_truncation(self) -> None:
+        import emoji_uploader
+
+        # Strips outer whitespace, normalizes tabs/newlines, removes control chars, preserves Unicode/symbols
+        res = emoji_uploader.validate_pack_title("  可愛貓咪\n\t🐱 / 2026: Best*\x00\x07  ")
+        self.assertEqual(res.title, "可愛貓咪 🐱 / 2026: Best*")
+        self.assertFalse(res.truncated)
+
+        # Rejects empty / whitespace / control-only inputs
+        for bad in (None, "", "   ", "\n\t  ", "\x00\x01\x7f"):
+            with self.assertRaises(emoji_uploader.TitleValidationError):
+                emoji_uploader.validate_pack_title(bad)
+
+        # Exact 64 chars passes unmodified
+        exact_64 = "貓" * 64
+        res_64 = emoji_uploader.validate_pack_title(exact_64)
+        self.assertEqual(res_64.title, exact_64)
+        self.assertEqual(len(res_64.title), 64)
+        self.assertFalse(res_64.truncated)
+
+        # >64 chars truncates cleanly when truncate=True and rejects when truncate=False
+        long_unicode = "🌟貓咪" * 30  # 90 chars
+        res_trunc = emoji_uploader.validate_pack_title(long_unicode, truncate=True)
+        self.assertTrue(res_trunc.truncated)
+        self.assertLessEqual(len(res_trunc.title), 64)
+        self.assertEqual(res_trunc.title, long_unicode[:64])
+
+        with self.assertRaises(emoji_uploader.TitleValidationError):
+            emoji_uploader.validate_pack_title("a" * 65, truncate=False)
+
+    def test_wastickers_filename_sanitization(self) -> None:
+        from modules import wa_converter
+
+        # Strips filesystem-unsafe chars while retaining Unicode, spaces, parens, hyphens
+        sanitized = wa_converter.sanitize_filename('可愛貓咪 🐱 / 2026: Best*?<>|\\"..ok')
+        for bad_ch in '<>:"/\\|?*':
+            self.assertNotIn(bad_ch, sanitized)
+        self.assertNotIn("..", sanitized)
+        self.assertIn("可愛貓咪", sanitized)
+        self.assertIn("🐱", sanitized)
+
+        # Fallback for empty or unsafe-only strings
+        self.assertEqual(wa_converter.sanitize_filename("///:::**"), "stickers")
+        self.assertEqual(wa_converter.sanitize_filename("...."), "stickers")
+        self.assertEqual(wa_converter.sanitize_filename("   "), "stickers")
+
+        # Windows reserved names escaped
+        self.assertEqual(wa_converter.sanitize_filename("CON"), "CON_pack")
+        self.assertEqual(wa_converter.sanitize_filename("nul"), "nul_pack")
+
+        # 64 4-byte emoji (256 UTF-8 bytes) strictly bounded <= max_bytes without broken UTF-8
+        emoji_64 = "🥳" * 64
+        capped = wa_converter.sanitize_filename(emoji_64, max_bytes=168)
+        self.assertLessEqual(len(capped.encode("utf-8")), 168)
+        self.assertGreater(len(capped), 0)
+        capped.encode("utf-8").decode("utf-8")
+
+    def test_wastickers_multipart_custom_title_and_filename_suffixing(self) -> None:
+        from modules import wa_converter
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            src_png = td_path / "base.png"
+            im = Image.new("RGBA", (256, 256), (90, 180, 240, 255))
+            im.save(src_png, "PNG")
+            im.close()
+
+            st_webp = wa_converter.convert_static_to_wa_webp(src_png, td_path / "st.webp")
+
+            # 1) 35 static stickers with Unicode + unsafe chars -> 30 + 5, both title.txt & filenames keep (Part 1)/(Part 2)
+            out1 = td_path / "out1"
+            out1.mkdir()
+            custom_title = "可愛貓咪 🐱 / 2026: Best*"
+            packs = wa_converter.build_wastickers_packs(
+                [st_webp] * 35,
+                output_dir=out1,
+                base_title=custom_title,
+                author="me",
+                pad_short_packs=True,
+            )
+            self.assertEqual([p.sticker_count for p in packs], [30, 5])
+            for idx, pack in enumerate(packs, start=1):
+                expected_title = f"{custom_title} (Part {idx})"
+                self.assertEqual(pack.title, expected_title)
+                self.assertTrue(pack.path.name.endswith(f" (Part {idx}).wastickers"))
+                for bad_ch in '<>:"/\\|?*':
+                    self.assertNotIn(bad_ch, pack.path.name)
+                with zipfile.ZipFile(pack.path, "r") as zf:
+                    self.assertEqual(zf.read("title.txt").decode("utf-8"), expected_title)
+
+            # 2) 64-char emoji title across 31 stickers -> [28, 3] and NEVER truncates (Part 1) / (Part 2)
+            out2 = td_path / "out2"
+            out2.mkdir()
+            long_emoji_title = "🥳" * 64
+            packs_long = wa_converter.build_wastickers_packs(
+                [st_webp] * 31,
+                output_dir=out2,
+                base_title=long_emoji_title,
+                author="me",
+                pad_short_packs=True,
+            )
+            self.assertEqual([p.sticker_count for p in packs_long], [28, 3])
+            for idx, pack in enumerate(packs_long, start=1):
+                self.assertEqual(pack.title, f"{long_emoji_title} (Part {idx})")
+                self.assertTrue(pack.path.name.endswith(f" (Part {idx}).wastickers"))
+                self.assertLessEqual(len(pack.path.name.encode("utf-8")), 255)
+                with zipfile.ZipFile(pack.path, "r") as zf:
+                    self.assertEqual(
+                        zf.read("title.txt").decode("utf-8"),
+                        f"{long_emoji_title} (Part {idx})",
+                    )
+
+    def test_rename_ownership_check_and_end_to_end_flow(self) -> None:
+        from types import SimpleNamespace
+        from telegram import MessageEntity
+        import emoji_uploader
+        import main
+
+        self.assertTrue(emoji_uploader.is_owned_by_bot("cat_pack_by_MyTestBot", "MyTestBot"))
+        self.assertTrue(emoji_uploader.is_owned_by_bot("cat_pack_by_mytestbot", "@MyTestBot"))
+        self.assertFalse(emoji_uploader.is_owned_by_bot("cat_pack_by_OtherBot", "MyTestBot"))
+        self.assertFalse(emoji_uploader.is_owned_by_bot("Animals", "MyTestBot"))
+        self.assertFalse(emoji_uploader.is_owned_by_bot("_by_MyTestBot", "MyTestBot"))
+        self.assertFalse(emoji_uploader.is_owned_by_bot("", "MyTestBot"))
+        self.assertFalse(emoji_uploader.is_owned_by_bot("cat_pack_by_MyTestBot", ""))
+
+        async def _run() -> None:
+            uid = 99001
+            main.SESSIONS.clear_pending_inputs(uid)
+            replies: list[str] = []
+
+            async def _reply_text(text: str, **kwargs):
+                replies.append(text)
+                return SimpleNamespace(text=text)
+
+            bot = mock.MagicMock()
+            bot.get_me = mock.AsyncMock(return_value=SimpleNamespace(username="TestStickerBot"))
+            bot.get_sticker_set = mock.AsyncMock(
+                return_value=SimpleNamespace(
+                    name="cat_123_by_TestStickerBot",
+                    title="Old Cat Title",
+                    sticker_type="custom_emoji",
+                )
+            )
+            bot.get_custom_emoji_stickers = mock.AsyncMock(
+                return_value=[SimpleNamespace(set_name="cat_123_by_TestStickerBot")]
+            )
+            bot.set_sticker_set_title = mock.AsyncMock(return_value=True)
+            ctx = SimpleNamespace(bot=bot, args=[], user_data={})
+
+            # Start /rename
+            msg = SimpleNamespace(
+                text="/rename",
+                entities=(),
+                caption_entities=(),
+                reply_text=_reply_text,
+            )
+            upd = SimpleNamespace(
+                effective_message=msg,
+                effective_user=SimpleNamespace(id=uid),
+            )
+            await main.rename_cmd(upd, ctx)
+            self.assertIsNotNone(main.SESSIONS.get_pending_rename(uid))
+            self.assertIn("更改貼圖包名稱", replies[-1])
+
+            # 1) Non-owned pack link rejected cleanly without calling set_sticker_set_title
+            msg_other = SimpleNamespace(
+                text="https://t.me/addstickers/foreign_by_OtherBot",
+                entities=(),
+                caption_entities=(),
+                reply_text=_reply_text,
+            )
+            await main.on_text(
+                SimpleNamespace(effective_message=msg_other, effective_user=SimpleNamespace(id=uid)),
+                ctx,
+            )
+            self.assertIn("無法更改呢個套件嘅名稱", replies[-1])
+            self.assertEqual(bot.set_sticker_set_title.await_count, 0)
+            self.assertEqual(main.SESSIONS.get_pending_rename(uid).data["rename_step"], "awaiting_pack")
+
+            # 2) Forwarded non-owned sticker also rejected
+            msg_foreign_sticker = SimpleNamespace(
+                sticker=SimpleNamespace(set_name="foreign_pack"),
+                reply_text=_reply_text,
+            )
+            await main.on_sticker(
+                SimpleNamespace(effective_message=msg_foreign_sticker, effective_user=SimpleNamespace(id=uid)),
+                ctx,
+            )
+            self.assertIn("無法更改呢個套件嘅名稱", replies[-1])
+            self.assertEqual(bot.set_sticker_set_title.await_count, 0)
+
+            # 3) Custom Emoji entity from a bot-owned pack resolves via get_custom_emoji_stickers
+            ce_ent = SimpleNamespace(type=MessageEntity.CUSTOM_EMOJI, custom_emoji_id="emoji_id_77")
+            msg_ce = SimpleNamespace(
+                text="😺",
+                entities=(ce_ent,),
+                caption_entities=(),
+                reply_text=_reply_text,
+            )
+            await main.on_text(
+                SimpleNamespace(effective_message=msg_ce, effective_user=SimpleNamespace(id=uid)),
+                ctx,
+            )
+            bot.get_custom_emoji_stickers.assert_awaited_once_with(["emoji_id_77"])
+            self.assertEqual(main.SESSIONS.get_pending_rename(uid).data["rename_step"], "awaiting_title")
+            self.assertIn("Old Cat Title", replies[-1])
+
+            # 4) Send new custom title (>64 chars auto-truncated cleanly)
+            new_raw_title = "🌟我的超級可愛貓咪包 " + ("喵" * 60)
+            msg_new_title = SimpleNamespace(
+                text=new_raw_title,
+                entities=(),
+                caption_entities=(),
+                reply_text=_reply_text,
+            )
+            await main.on_text(
+                SimpleNamespace(effective_message=msg_new_title, effective_user=SimpleNamespace(id=uid)),
+                ctx,
+            )
+            expected_title = emoji_uploader.validate_pack_title(new_raw_title, truncate=True).title
+            bot.set_sticker_set_title.assert_awaited_once_with(
+                name="cat_123_by_TestStickerBot",
+                title=expected_title,
+            )
+            self.assertIsNone(main.SESSIONS.get_pending_rename(uid))
+            self.assertIn("https://t.me/addemoji/cat_123_by_TestStickerBot", replies[-1])
+
+            main.SESSIONS.clear_pending_inputs(uid)
+
+        asyncio.run(_run())
+
+    def test_custom_title_step_fast_path_and_custom_reply(self) -> None:
+        from types import SimpleNamespace
+        import main
+
+        store = main.SessionStore(ttl_seconds=60.0)
+        s_t = store.create(user_id=55, kind="threads", data={"awaiting_title": True})
+        s_r = store.create(user_id=55, kind="rename", data={"rename_step": "awaiting_pack"})
+        self.assertEqual(store.get_pending_title(55).session_id, s_t.session_id)
+        self.assertEqual(store.get_pending_rename(55).session_id, s_r.session_id)
+        store.clear_pending_inputs(55)
+        self.assertIsNone(store.get_pending_title(55))
+        self.assertIsNone(store.get_pending_rename(55))
+
+        async def _run() -> None:
+            uid = 99002
+            main.SESSIONS.clear_pending_inputs(uid)
+            edited_calls: list[tuple[str, object]] = []
+            replied_texts: list[str] = []
+
+            class _FakeMsg:
+                async def edit_text(self, text: str, **kwargs):
+                    edited_calls.append((text, kwargs.get("reply_markup")))
+                    return SimpleNamespace(text=text)
+
+                async def reply_text(self, text: str, **kwargs):
+                    replied_texts.append(text)
+                    return _FakeMsg()
+
+            def _make_query(data_str: str):
+                return SimpleNamespace(
+                    data=data_str,
+                    from_user=SimpleNamespace(id=uid),
+                    message=_FakeMsg(),
+                    answer=mock.AsyncMock(),
+                )
+
+            # Create one session per prefix (tg, th, up, ln)
+            s_tg = main.SESSIONS.create(
+                user_id=uid,
+                kind="tg_pack",
+                data={"set_name": "orig_pack", "title": "Orig Pack", "total": 10},
+            )
+            s_th = main.SESSIONS.create(
+                user_id=uid,
+                kind="threads",
+                data={"op_username": "alice", "shortcode": "AbC1", "items": [{"media_type": "video"}], "image_count": 0, "video_count": 1, "main_post_count": 1, "self_reply_count": 0},
+            )
+            s_up = main.SESSIONS.create(
+                user_id=uid,
+                kind="upload",
+                data={"file_id": "f1", "title": "my_grid", "width": 500, "height": 500, "split_mode": "no", "bg_mode": "local", "anim_mode": "static"},
+            )
+            s_ln = main.SESSIONS.create(
+                user_id=uid,
+                kind="line",
+                data={"kind": "emoji", "product_id": "hex1", "title": "LineCute", "url": "https://line.me", "has_animation": True, "total_count": 2, "items": [{"item_id": "001"}]},
+            )
+
+            ctx = SimpleNamespace(bot=mock.MagicMock(), user_data={})
+
+            # 1) Selecting output triggers custom title prompt (not conversion) across all 4 flows
+            for cb_data in (
+                f"tg:{s_tg.session_id}:emoji",
+                f"th:{s_th.session_id}:out:wa",
+                f"up:{s_up.session_id}:out:tg_sticker",
+                f"ln:{s_ln.session_id}:out:tg_emoji",
+            ):
+                edited_calls.clear()
+                await main.on_callback(
+                    SimpleNamespace(callback_query=_make_query(cb_data)),
+                    ctx,
+                )
+                text_shown, markup = edited_calls[-1]
+                btn_texts = [btn.text for row in markup.inline_keyboard for btn in row]
+                self.assertIn("✅ 用預設名直接整", btn_texts)
+                self.assertIn("✏️ 自訂名稱", btn_texts)
+                self.assertIn("預設貼圖包名稱", text_shown)
+
+            # 2) Fast-path button ("title:default") invokes conversion immediately with custom_title=None
+            with mock.patch("main._execute_tg_pack_conversion", new_callable=mock.AsyncMock) as mock_tg_exec:
+                await main.on_callback(
+                    SimpleNamespace(callback_query=_make_query(f"tg:{s_tg.session_id}:title:default")),
+                    ctx,
+                )
+                mock_tg_exec.assert_awaited_once()
+                self.assertIsNone(s_tg.data.get("custom_title"))
+
+            # 3) Custom title button ("title:custom") sets awaiting_title=True, text reply passes custom title verbatim
+            await main.on_callback(
+                SimpleNamespace(callback_query=_make_query(f"ln:{s_ln.session_id}:title:custom")),
+                ctx,
+            )
+            self.assertTrue(s_ln.data.get("awaiting_title"))
+            self.assertEqual(main.SESSIONS.get_pending_title(uid).session_id, s_ln.session_id)
+
+            with mock.patch("main.run_line_conversion", new_callable=mock.AsyncMock) as mock_ln_run:
+                msg_title = _FakeMsg()
+                msg_title.text = "  超得意自訂包 🐣  "
+                await main.on_text(
+                    SimpleNamespace(effective_message=msg_title, effective_user=SimpleNamespace(id=uid)),
+                    ctx,
+                )
+                mock_ln_run.assert_awaited_once()
+                self.assertEqual(s_ln.data.get("custom_title"), "超得意自訂包 🐣")
+                self.assertFalse(s_ln.data.get("awaiting_title"))
+
+            # 4) Replying "cancel" while awaiting custom title cancels cleanly without starting conversion
+            await main.on_callback(
+                SimpleNamespace(callback_query=_make_query(f"th:{s_th.session_id}:title:custom")),
+                ctx,
+            )
+            with mock.patch("main.run_threads_conversion", new_callable=mock.AsyncMock) as mock_th_run:
+                msg_cancel = _FakeMsg()
+                msg_cancel.text = "cancel"
+                await main.on_text(
+                    SimpleNamespace(effective_message=msg_cancel, effective_user=SimpleNamespace(id=uid)),
+                    ctx,
+                )
+                mock_th_run.assert_not_awaited()
+                self.assertIsNone(main.SESSIONS.get(s_th.session_id, uid))
+                self.assertIn("已取消", replied_texts[-1])
+
+            main.SESSIONS.clear_pending_inputs(uid)
+            for s in (s_tg, s_th, s_up, s_ln):
+                main.SESSIONS.delete(s.session_id)
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
