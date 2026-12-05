@@ -720,6 +720,114 @@ class TestThreadsScraper(unittest.TestCase):
             self.assertIn("html_len", joined)
             self.assertIn("login_wall", joined)
 
+    def test_inline_sticker_webp_and_gif_extraction(self) -> None:
+        from modules import threads_scraper
+
+        payload = {
+            "require": [
+                [
+                    "RelayPrefetchedStreamCache",
+                    "next",
+                    [],
+                    {
+                        "thread_items": [
+                            {
+                                "post": {
+                                    "pk": "555",
+                                    "code": "STICKER123",
+                                    "user": {
+                                        "username": "sticker_op",
+                                        "profile_pic_url": "https://scontent.cdninstagram.com/v/t51.2885-19/op_s150x150.jpg?profile_pic=1",
+                                    },
+                                    "caption": {"text": "自存貼圖"},
+                                    "media_entities": [
+                                        {
+                                            "id": "me_1",
+                                            "webp_url": "https://scontent.cdninstagram.com/v/t51.82787-15/sticker_a.webp",
+                                            "width": 512,
+                                            "height": 512,
+                                        }
+                                    ],
+                                    "text_post_app_info": {
+                                        "text_fragments": {
+                                            "fragments": [
+                                                {
+                                                    "fragment_type": "emoji",
+                                                    "id": "em_2",
+                                                    "emoji_url": "https://media2.giphy.com/media/v1.tok/GifB/200.gif",
+                                                }
+                                            ]
+                                        }
+                                    },
+                                    "quoted_post": {
+                                        "pk": "666",
+                                        "code": "QUOTE999",
+                                        "sticker_url": "https://scontent.cdninstagram.com/v/t51.82787-15/quoted_sticker.webp",
+                                    },
+                                }
+                            }
+                        ]
+                    },
+                ]
+            ]
+        }
+        mock_html = (
+            '<html><head><script type="application/json">'
+            f"{json.dumps(payload)}"
+            "</script></head><body></body></html>"
+        )
+        res = threads_scraper.parse_threads_html(
+            mock_html,
+            target_url="https://www.threads.com/@sticker_op/post/STICKER123",
+            target_code="STICKER123",
+            hint_username="sticker_op",
+        )
+        self.assertEqual(res.op_username, "sticker_op")
+        self.assertEqual(len(res.items), 2)
+        self.assertEqual(
+            res.items[0].url,
+            "https://scontent.cdninstagram.com/v/t51.82787-15/sticker_a.webp",
+        )
+        self.assertEqual(res.items[0].media_type, "image")
+        self.assertEqual(
+            res.items[1].url,
+            "https://media2.giphy.com/media/v1.tok/GifB/200.gif",
+        )
+        self.assertEqual(res.items[1].media_type, "video")
+        joined_urls = "\n".join(it.url for it in res.items)
+        self.assertNotIn("op_s150x150", joined_urls)
+        self.assertNotIn("quoted_sticker.webp", joined_urls)
+
+        embed_html = """
+        <html><body>
+          <div class="OuterContainer OuterContainerFull">
+            <div class="AvatarContainer">
+              <img class="img" alt="sticker_op" src="https://scontent.cdninstagram.com/v/t51.2885-19/av_s150x150.jpg?profile_pic=1" />
+            </div>
+            <img class="sticker" src="https://scontent.cdninstagram.com/v/t51.82787-15/embed_s1.webp" />
+            <img src="https://media1.tenor.com/m/demo/anim_s2.gif" />
+          </div>
+        </body></html>
+        """
+        emb = threads_scraper.parse_threads_embed_html(
+            embed_html,
+            target_url="https://www.threads.com/@sticker_op/post/STICKER123",
+            target_code="STICKER123",
+            hint_username="sticker_op",
+        )
+        self.assertEqual(len(emb.items), 2)
+        self.assertEqual(
+            emb.items[0].url,
+            "https://scontent.cdninstagram.com/v/t51.82787-15/embed_s1.webp",
+        )
+        self.assertEqual(emb.items[0].media_type, "image")
+        self.assertEqual(
+            emb.items[1].url,
+            "https://media1.tenor.com/m/demo/anim_s2.gif",
+        )
+        self.assertEqual(emb.items[1].media_type, "video")
+        self.assertNotIn("av_s150x150", "\n".join(it.url for it in emb.items))
+
 
 class TestSheetSplitter(unittest.TestCase):
     def test_synthetic_5x8_40_grid_with_floating_dots_and_interior_white(self) -> None:
@@ -888,13 +996,148 @@ class TestAnimator(unittest.TestCase):
                 self.assertEqual(w_im.convert("RGBA").getpixel((0, 0))[3], 0)
 
 
+class TestSelector(unittest.TestCase):
+    def test_parse_selection_and_range_edge_cases(self) -> None:
+        from modules import selector
+
+        r_range = selector.parse_selection("1-29", 30)
+        self.assertEqual(r_range.action, "select")
+        self.assertEqual(r_range.indices, list(range(1, 30)))
+
+        r_combo = selector.parse_selection("1-15, 18，20-29", 30)
+        self.assertEqual(
+            r_combo.indices, list(range(1, 16)) + [18] + list(range(20, 30))
+        )
+
+        self.assertEqual(
+            selector.parse_range_input("1-3 5 7-9", 10), [1, 2, 3, 5, 7, 8, 9]
+        )
+        self.assertEqual(
+            selector.parse_range_input("１－３，５", 10), [1, 2, 3, 5]
+        )
+        self.assertEqual(
+            selector.parse_range_input("5, 1-3, 2, 5", 10), [5, 1, 2, 3]
+        )
+
+        r_all_en = selector.parse_selection("all", 12)
+        r_all_zh = selector.parse_selection("全部", 12)
+        self.assertEqual(r_all_en.action, "select")
+        self.assertEqual(r_all_en.indices, list(range(1, 13)))
+        self.assertEqual(r_all_zh.indices, list(range(1, 13)))
+
+        r_cancel_en = selector.parse_selection("cancel", 12)
+        r_cancel_zh = selector.parse_selection("取消", 12)
+        self.assertEqual(r_cancel_en.action, "cancel")
+        self.assertEqual(r_cancel_en.indices, [])
+        self.assertEqual(r_cancel_zh.action, "cancel")
+
+        self.assertEqual(
+            selector.format_index_summary([1, 2, 3, 5, 7, 8, 9]), "1-3, 5, 7-9"
+        )
+
+        for bad in ("0", "1-31", "10-5", "abc"):
+            with self.assertRaises(selector.SelectionParseError):
+                selector.parse_selection(bad, 30)
+
+    def test_generate_contact_sheets_65_items_two_pages(self) -> None:
+        from modules import selector
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            src_dir = td_path / "src"
+            out_dir = td_path / "sheets"
+            src_dir.mkdir()
+
+            paths: list[Path] = []
+            # 1: pure-white RGBA sticker PNG
+            p_white = src_dir / "item_001.png"
+            w_im = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+            ImageDraw.Draw(w_im).ellipse((16, 16, 112, 112), fill=(255, 255, 255, 255))
+            w_im.save(p_white, "PNG")
+            w_im.close()
+            paths.append(p_white)
+
+            # 2: pure-black RGBA sticker PNG
+            p_black = src_dir / "item_002.png"
+            b_im = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+            ImageDraw.Draw(b_im).rectangle((20, 20, 108, 108), fill=(0, 0, 0, 255))
+            b_im.save(p_black, "PNG")
+            b_im.close()
+            paths.append(p_black)
+
+            # 3: 3-frame animated .gif
+            p_gif = src_dir / "item_003.gif"
+            gif_frames = [
+                Image.new("RGBA", (96, 96), (255, i * 60, 40, 255))
+                for i in range(3)
+            ]
+            gif_frames[0].save(
+                p_gif,
+                format="GIF",
+                save_all=True,
+                append_images=gif_frames[1:],
+                duration=80,
+                loop=0,
+            )
+            for f in gif_frames:
+                f.close()
+            paths.append(p_gif)
+
+            # 4: 3-frame animated .webp
+            p_webp = src_dir / "item_004.webp"
+            webp_frames = [
+                Image.new("RGBA", (96, 96), (40, i * 70, 255, 255))
+                for i in range(3)
+            ]
+            webp_frames[0].save(
+                p_webp,
+                format="WEBP",
+                save_all=True,
+                append_images=webp_frames[1:],
+                duration=80,
+                loop=0,
+            )
+            for f in webp_frames:
+                f.close()
+            paths.append(p_webp)
+
+            # 5..65: standard colored PNGs
+            for idx in range(5, 66):
+                p = src_dir / f"item_{idx:03d}.png"
+                im = Image.new("RGBA", (80, 80), ((idx * 37) % 255, (idx * 73) % 255, 180, 255))
+                im.save(p, "PNG")
+                im.close()
+                paths.append(p)
+
+            pages = selector.generate_contact_sheets(paths, out_dir)
+            self.assertEqual(len(pages), 2)
+
+            p1, p2 = pages
+            self.assertEqual(
+                (p1.page_num, p1.total_pages, p1.start_index, p1.end_index, p1.item_count),
+                (1, 2, 1, 50, 50),
+            )
+            self.assertEqual(
+                (p2.page_num, p2.total_pages, p2.start_index, p2.end_index, p2.item_count),
+                (2, 2, 51, 65, 15),
+            )
+            self.assertTrue(p1.path.exists())
+            self.assertTrue(p2.path.exists())
+            with Image.open(p1.path) as im1:
+                self.assertEqual(im1.format, "PNG")
+                self.assertEqual(im1.size, (524, 1072))
+            with Image.open(p2.path) as im2:
+                self.assertEqual(im2.format, "PNG")
+                self.assertEqual(im2.size, (524, 344))
+
+
 class TestLazyImportsAndIntegration(unittest.TestCase):
     def test_main_does_not_eagerly_import_heavy_modules(self) -> None:
         code = (
             "import sys, main; "
             "heavy = ['curl_cffi', 'parsel', 'bs4', 'numpy', 'rlottie_python', "
             "'modules.wa_converter', 'modules.threads_scraper', 'modules.bg_remover', "
-            "'modules.sheet_splitter', 'modules.animator']; "
+            "'modules.sheet_splitter', 'modules.animator', 'modules.selector']; "
             "loaded = [m for m in heavy if m in sys.modules]; "
             "assert not loaded, f'Eagerly imported: {loaded}'; "
             "print('LAZY_OK')"
@@ -920,6 +1163,13 @@ class TestLazyImportsAndIntegration(unittest.TestCase):
         self.assertIsNone(store.get(sess.session_id, user_id=99))  # wrong user rejected
         sess.created_at -= 1.0
         self.assertIsNone(store.get(sess.session_id, user_id=42))  # expired
+
+        sel_store = main.SessionStore(ttl_seconds=60.0)
+        s1 = sel_store.create(user_id=77, kind="tg_pack", data={"awaiting_selection": True})
+        self.assertEqual(sel_store.get_pending_selection(77).session_id, s1.session_id)
+        self.assertIsNone(sel_store.get_pending_selection(88))
+        sel_store.clear_pending_selections(77)
+        self.assertIsNone(sel_store.get_pending_selection(77))
 
         # Verify TG regular video sticker conversion (512x512 VP9 <= 256KB, no audio)
         with tempfile.TemporaryDirectory() as td:

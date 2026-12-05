@@ -309,6 +309,8 @@ def _is_allowed_media_host(url: str) -> bool:
         or host.endswith(".fbcdn.net")
         or host == "giphy.com"
         or host.endswith(".giphy.com")
+        or host == "tenor.com"
+        or host.endswith(".tenor.com")
     )
 
 
@@ -480,9 +482,15 @@ def parse_threads_embed_html(
         if not _is_allowed_media_host(chosen_url) or _is_avatar_or_icon_url(chosen_url):
             continue
 
+        chosen_path = (urlparse(chosen_url).path or "").lower()
+        chosen_host = (urlparse(chosen_url).netloc or "").lower()
         is_inline_sticker = (
             "inlinesticker" in img_class
-            or "giphy.com" in (urlparse(chosen_url).netloc or "").lower()
+            or "sticker" in img_class
+            or "emoji" in img_class
+            or "giphy.com" in chosen_host
+            or "tenor.com" in chosen_host
+            or chosen_path.endswith((".gif", ".webp"))
         )
         if not is_inline_sticker:
             # 過濾極小圖示（明確標記寬或高 <= 64）
@@ -496,7 +504,10 @@ def parse_threads_embed_html(
 
         giphy_id = _extract_giphy_id(chosen_url)
         media_id = f"giphy:{giphy_id}" if giphy_id else ""
-        media_type = _media_type_for_url(chosen_url, default="image") if is_inline_sticker else "image"
+        if is_inline_sticker and chosen_path.endswith((".gif", ".mp4")):
+            media_type = "video"
+        else:
+            media_type = "image"
 
         _register_item(
             ThreadsMediaItem(
@@ -548,9 +559,140 @@ def _pick_best_candidate(candidates: Any) -> tuple[str, int, int] | None:
     return best_url, best_w, best_h
 
 
+_STICKER_WALK_SKIP_KEYS = frozenset({
+    "user",
+    "root_post_author",
+    "reply_to_author",
+    "profile_pic_url",
+    "hd_profile_pic_url_info",
+    "hd_profile_pic_versions",
+    "quoted_post",
+    "reposted_post",
+    "quoted_attachment_post",
+    "sharing_friction_info",
+    "image_versions2",
+    "video_versions",
+    "carousel_media",
+    "giphy_media_info",
+})
+
+_STICKER_URL_KEY_PRIORITY = (
+    "sticker_url",
+    "emoji_url",
+    "webp_url",
+    "gif_url",
+    "animated_url",
+    "image_url",
+    "url",
+)
+
+
+def _walk_post_sticker_urls(
+    obj: Any,
+    out: list[ThreadsMediaItem],
+    seen_urls: set[str],
+    seen_ids: set[str],
+    from_self_reply: bool,
+    parent_key: str = "",
+    seen_objs: set[int] | None = None,
+) -> None:
+    """遞迴掃描目標貼文內非作者子樹嘅 .webp / .gif / sticker / emoji_url 連結。"""
+    if seen_objs is None:
+        seen_objs = set()
+
+    if isinstance(obj, list):
+        for elem in obj:
+            _walk_post_sticker_urls(
+                elem, out, seen_urls, seen_ids, from_self_reply, parent_key, seen_objs
+            )
+        return
+
+    if not isinstance(obj, dict):
+        return
+
+    oid = id(obj)
+    if oid in seen_objs:
+        return
+    seen_objs.add(oid)
+
+    def _try_add_url(candidate_url: str, hint_key: str) -> bool:
+        if not isinstance(candidate_url, str) or not candidate_url.startswith("http"):
+            return False
+        if not _is_allowed_media_host(candidate_url) or _is_avatar_or_icon_url(candidate_url):
+            return False
+        path_lower = (urlparse(candidate_url).path or "").lower()
+        key_lower = hint_key.lower()
+        pkey_lower = parent_key.lower()
+        is_sticker_ext = path_lower.endswith((".webp", ".gif"))
+        is_sticker_key = (
+            key_lower in ("sticker_url", "emoji_url", "webp_url", "gif_url", "animated_url")
+            or ("sticker" in key_lower and not path_lower.endswith(".html"))
+            or ("sticker" in pkey_lower and key_lower in ("url", "image_url", "src"))
+            or ("media_entit" in pkey_lower and is_sticker_ext)
+        )
+        if not (is_sticker_ext or is_sticker_key):
+            return False
+
+        ukey = _canonical_url_key(candidate_url)
+        gid = _extract_giphy_id(candidate_url)
+        sid = str(
+            obj.get("sticker_id")
+            or obj.get("emoji_id")
+            or obj.get("id")
+            or obj.get("pk")
+            or gid
+            or ""
+        )
+        id_key = f"giphy:{gid}" if gid else (f"sticker:{sid}" if sid else "")
+        if ukey in seen_urls or (id_key and id_key in seen_ids):
+            return False
+        seen_urls.add(ukey)
+        if id_key:
+            seen_ids.add(id_key)
+
+        mtype = "video" if path_lower.endswith((".gif", ".mp4")) else "image"
+        out.append(
+            ThreadsMediaItem(
+                media_type=mtype,
+                url=candidate_url,
+                width=int(obj.get("width") or 0) if str(obj.get("width") or "").isdigit() else 0,
+                height=int(obj.get("height") or 0) if str(obj.get("height") or "").isdigit() else 0,
+                media_id=id_key,
+                from_self_reply=from_self_reply,
+            )
+        )
+        return True
+
+    # 若同一 dict 同時帶有多個 sticker URL 欄位，依優先次序只取 1 個代表 URL 避免重複
+    matched_key: str | None = None
+    has_explicit_sticker_key = any(
+        k in obj for k in ("sticker_url", "emoji_url", "webp_url", "gif_url", "animated_url")
+    )
+    if has_explicit_sticker_key:
+        for pk in _STICKER_URL_KEY_PRIORITY:
+            val = obj.get(pk)
+            if isinstance(val, str) and _try_add_url(val, pk):
+                matched_key = pk
+                break
+
+    for k, v in obj.items():
+        if k in _STICKER_WALK_SKIP_KEYS:
+            continue
+        if matched_key is not None and k in _STICKER_URL_KEY_PRIORITY and isinstance(v, str):
+            continue
+        if isinstance(v, str):
+            _try_add_url(v, k)
+        elif isinstance(v, (dict, list)):
+            _walk_post_sticker_urls(
+                v, out, seen_urls, seen_ids, from_self_reply, k, seen_objs
+            )
+
+
 def _extract_inline_stickers(node: dict[str, Any], from_self_reply: bool) -> list[ThreadsMediaItem]:
-    """抽出 text_post_app_info.text_fragments 入面嘅 Giphy Inline Stickers 同 giphy_media_info。"""
+    """抽出 text_fragments、media_entities、giphy_media_info 及內嵌 .webp/.gif 貼圖連結。"""
     items: list[ThreadsMediaItem] = []
+    seen_urls: set[str] = set()
+    seen_ids: set[str] = set()
 
     giphy_info = node.get("giphy_media_info")
     if isinstance(giphy_info, dict):
@@ -562,44 +704,23 @@ def _extract_inline_stickers(node: dict[str, Any], from_self_reply: bool) -> lis
                     gurl = variant.get("mp4") or variant.get("webp") or variant.get("url")
                     if isinstance(gurl, str) and gurl.startswith("http"):
                         gid = str(giphy_info.get("id") or _extract_giphy_id(gurl) or "")
+                        id_key = f"giphy:{gid}" if gid else ""
+                        seen_urls.add(_canonical_url_key(gurl))
+                        if id_key:
+                            seen_ids.add(id_key)
                         items.append(
                             ThreadsMediaItem(
                                 media_type=_media_type_for_url(gurl, default="video"),
                                 url=gurl,
                                 width=int(variant.get("width") or 0),
                                 height=int(variant.get("height") or 0),
-                                media_id=f"giphy:{gid}" if gid else "",
+                                media_id=id_key,
                                 from_self_reply=from_self_reply,
                             )
                         )
                         break
 
-    tpai = node.get("text_post_app_info")
-    if isinstance(tpai, dict):
-        tf = tpai.get("text_fragments")
-        fragments = tf.get("fragments") if isinstance(tf, dict) else None
-        if isinstance(fragments, list):
-            for frag in fragments:
-                if not isinstance(frag, dict):
-                    continue
-                if frag.get("fragment_type") != "inline_sticker":
-                    continue
-                sticker_obj = frag.get("inline_sticker_fragment")
-                if not isinstance(sticker_obj, dict):
-                    continue
-                surl = sticker_obj.get("sticker_url")
-                if not isinstance(surl, str) or not surl.startswith("http"):
-                    continue
-                sid = str(sticker_obj.get("sticker_id") or _extract_giphy_id(surl) or "")
-                items.append(
-                    ThreadsMediaItem(
-                        media_type=_media_type_for_url(surl, default="image"),
-                        url=surl,
-                        media_id=f"giphy:{sid}" if sid else "",
-                        from_self_reply=from_self_reply,
-                    )
-                )
-
+    _walk_post_sticker_urls(node, items, seen_urls, seen_ids, from_self_reply)
     return items
 
 
@@ -612,6 +733,7 @@ def _extract_media_from_node(node: dict[str, Any], from_self_reply: bool) -> lis
         for child in carousel:
             if isinstance(child, dict):
                 items.extend(_extract_single_media_object(child, from_self_reply))
+        items.extend(_extract_inline_stickers(node, from_self_reply))
         if items:
             return items
 
@@ -879,6 +1001,11 @@ def parse_threads_html(
             or "RelayPrefetchedStreamCache" in raw_stripped
             or "inline_sticker" in raw_stripped
             or "giphy_media_info" in raw_stripped
+            or "media_entities" in raw_stripped
+            or "emoji_url" in raw_stripped
+            or "sticker_url" in raw_stripped
+            or ".webp" in raw_stripped
+            or ".gif" in raw_stripped
             or (target_code and target_code in raw_stripped)
         ):
             continue

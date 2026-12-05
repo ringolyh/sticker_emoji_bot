@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import secrets
+import subprocess
 import sys
 import tempfile
 import threading
@@ -184,6 +185,23 @@ class SessionStore:
             return None
         return sess
 
+    def get_pending_selection(self, user_id: int) -> UserSession | None:
+        self.cleanup_expired()
+        candidates = [
+            sess for sess in self._store.values()
+            if sess.user_id == user_id and sess.data.get("awaiting_selection")
+        ]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda s: s.created_at, reverse=True)
+        return candidates[0]
+
+    def clear_pending_selections(self, user_id: int) -> None:
+        self.cleanup_expired()
+        for sess in self._store.values():
+            if sess.user_id == user_id and sess.data.get("awaiting_selection"):
+                sess.data["awaiting_selection"] = False
+
     def delete(self, session_id: str) -> None:
         self._store.pop(session_id, None)
 
@@ -245,22 +263,48 @@ def build_set_summary(sticker_set: StickerSet) -> str:
     )
 
 
-def build_tg_target_keyboard(session_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
+SELECT_PROMPT_TEXT = (
+    "請直接回覆想保留嘅編號，例如：<code>1-29</code> 或 <code>1-15, 18, 20-29</code>"
+    "（回覆 <code>all</code> 全選，或 <code>cancel</code> 取消）"
+)
+
+
+def build_select_choice_keyboard(
+    prefix: str, session_id: str, total: int, back_cb: str | None = None
+) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(f"✅ 全部要 (共 {total} 個)", callback_data=f"{prefix}:{session_id}:sel:all")],
+        [InlineKeyboardButton("🔢 出編號預覽圖自選", callback_data=f"{prefix}:{session_id}:sel:pick")],
+    ]
+    if back_cb:
+        rows.append([InlineKeyboardButton("⬅️ 返回上一步", callback_data=back_cb)])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_tg_target_keyboard(
+    session_id: str, back_cb: str | None = None
+) -> InlineKeyboardMarkup:
+    rows = [
         [InlineKeyboardButton("✨ 轉做 TG Custom Emoji", callback_data=f"tg:{session_id}:emoji")],
         [InlineKeyboardButton("💚 轉做 WhatsApp (.wastickers)", callback_data=f"tg:{session_id}:wa")],
-    ])
+    ]
+    if back_cb:
+        rows.append([InlineKeyboardButton("⬅️ 返回重選貼圖", callback_data=back_cb)])
+    return InlineKeyboardMarkup(rows)
 
 
 def build_split_keyboard(
-    prefix: str, session_id: str, is_threads: bool = False
+    prefix: str, session_id: str, is_threads: bool = False, back_cb: str | None = None
 ) -> InlineKeyboardMarkup:
     yes_label = "✂️ 自動切割成多張" if is_threads else "✂️ 自動切割合集圖 (變多張)"
     no_label = "🖼️ 保留單張" if is_threads else "🖼️ 當單張圖處理"
-    return InlineKeyboardMarkup([
+    rows = [
         [InlineKeyboardButton(yes_label, callback_data=f"{prefix}:{session_id}:split:yes")],
         [InlineKeyboardButton(no_label, callback_data=f"{prefix}:{session_id}:split:no")],
-    ])
+    ]
+    if back_cb:
+        rows.append([InlineKeyboardButton("⬅️ 返回上一步", callback_data=back_cb)])
+    return InlineKeyboardMarkup(rows)
 
 
 def build_bg_keyboard(
@@ -399,9 +443,11 @@ def progress_bar(done: int, total: int, width: int = 12) -> str:
 async def prompt_tg_pack_target(
     update: Update, context: ContextTypes.DEFAULT_TYPE, set_name: str
 ) -> None:
-    """讀取 TG 套件資料，顯示 InlineKeyboard 讓用戶揀 TG Custom Emoji 或 WhatsApp。"""
+    """讀取 TG 套件資料；若多於 1 張先詢問全部或編號自選，否則直接選目標格式。"""
     message = update.effective_message
     user = update.effective_user
+    user_id = user.id if user else 0
+    SESSIONS.clear_pending_selections(user_id)
     status = await message.reply_text("🔍 讀取緊貼圖套件資料，請稍候…")
 
     try:
@@ -417,21 +463,33 @@ async def prompt_tg_pack_target(
         await status.edit_text(f"⚠️ Telegram API 發生錯誤：{e}")
         return
 
+    total = len(sticker_set.stickers)
     sess = SESSIONS.create(
-        user_id=user.id if user else 0,
+        user_id=user_id,
         kind="tg_pack",
         data={
             "set_name": sticker_set.name,
             "title": sticker_set.title,
+            "total": total,
+            "selected_indices": None,
+            "awaiting_selection": False,
         },
     )
     summary = build_set_summary(sticker_set)
-    await status.edit_text(
-        f"{summary}\n\n👇 <b>請選擇想轉換嘅目標格式：</b>",
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
-        reply_markup=build_tg_target_keyboard(sess.session_id),
-    )
+    if total > 1:
+        await status.edit_text(
+            f"{summary}\n\n👇 <b>呢套貼圖有 {total} 張，你想全部轉定自選編號？</b>",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=build_select_choice_keyboard("tg", sess.session_id, total),
+        )
+    else:
+        await status.edit_text(
+            f"{summary}\n\n👇 <b>請選擇想轉換嘅目標格式：</b>",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=build_tg_target_keyboard(sess.session_id),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -549,6 +607,7 @@ async def convert_tg_pack_to_whatsapp(
     context: ContextTypes.DEFAULT_TYPE,
     status: Message,
     sticker_set: StickerSet,
+    stickers_override: list[Sticker] | None = None,
 ) -> None:
     """將 TG 貼圖套件逐張轉成 WhatsApp .wastickers 並直接傳送俾用戶。"""
     if context.user_data.get("busy"):
@@ -559,10 +618,12 @@ async def convert_tg_pack_to_whatsapp(
     # 懶載入 WhatsApp 轉檔模組
     from modules import wa_converter
 
-    header = build_set_summary(sticker_set)
-    progress = ProgressMessage(status, header)
-    stickers = list(sticker_set.stickers)
+    stickers = list(stickers_override) if stickers_override is not None else list(sticker_set.stickers)
     total = len(stickers)
+    header = build_set_summary(sticker_set)
+    if stickers_override is not None and total != len(sticker_set.stickers):
+        header += f"\n\n✂️ <b>已自選保留：</b>{total} / {len(sticker_set.stickers)} 張"
+    progress = ProgressMessage(status, header)
     failures: list[str] = []
 
     try:
@@ -702,9 +763,11 @@ async def convert_tg_pack_to_whatsapp(
 async def handle_threads_url(
     update: Update, context: ContextTypes.DEFAULT_TYPE, url: str
 ) -> None:
-    """擷取 Threads 公開帖文媒體、檢查合集圖，並引導用戶完成設定流程。"""
+    """擷取 Threads 公開帖文媒體、檢查合集圖，並引導用戶完成設定流程（支援多項目編號自選）。"""
     message = update.effective_message
     user = update.effective_user
+    user_id = user.id if user else 0
+    SESSIONS.clear_pending_selections(user_id)
     status = await message.reply_text("🔍 讀取緊 Threads 公開帖文媒體，請稍候…")
 
     # 懶載入 Threads 爬蟲模組
@@ -761,11 +824,12 @@ async def handle_threads_url(
         except Exception as e:
             logger.debug("Threads 合集預檢出錯：%s", e)
 
+    total_items = len(result.items)
     session_data = {
         "url": result.url,
         "shortcode": result.shortcode,
         "op_username": result.op_username,
-        "total_count": len(result.items),
+        "total_count": total_items,
         "image_count": result.image_count,
         "video_count": result.video_count,
         "main_post_count": result.main_post_count,
@@ -775,24 +839,37 @@ async def handle_threads_url(
         "split_sheets": False,
         "bg_mode": "local" if result.image_count > 0 else "none",
         "anim_mode": "static",
+        "selection_scope": "items",
+        "awaiting_selection": False,
+        "sheet_boxes": None,
+        "sheet_bg_color": None,
+        "sheet_transparent_bg": False,
         # 只存輕量 dict，唔保留任何 HTML / 原始 JSON
         "items": [
             {
                 "media_type": item.media_type,
                 "url": item.url,
+                "preview_url": item.preview_url,
                 "from_self_reply": item.from_self_reply,
             }
             for item in result.items
         ],
     }
     sess = SESSIONS.create(
-        user_id=user.id if user else 0,
+        user_id=user_id,
         kind="threads",
         data=session_data,
     )
     summary = build_threads_summary_html(session_data)
 
-    if result.image_count > 0 and has_grid:
+    if total_items > 1:
+        await status.edit_text(
+            f"{summary}\n\n👇 <b>呢條帖文共有 {total_items} 個媒體，你想全部轉定自選編號？</b>",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=build_select_choice_keyboard("th", sess.session_id, total_items),
+        )
+    elif result.image_count > 0 and has_grid:
         await status.edit_text(
             f"{summary}\n\n"
             f"🔍 <b>偵測到高解像度合集圖（約 {grid_hint_count} 格）！</b>\n"
@@ -826,6 +903,460 @@ def _is_single_frame_gif(path: Path) -> bool:
 
     with Image.open(path) as im:
         return getattr(im, "n_frames", 1) <= 1
+
+
+def _is_animated_pillow(path: Path) -> bool:
+    """檢查圖片檔（GIF / WebP）係咪多幀動態圖片。"""
+    from PIL import Image
+
+    try:
+        with Image.open(path) as im:
+            return getattr(im, "n_frames", 1) > 1
+    except OSError:
+        return False
+
+
+def _animated_webp_to_webm(
+    src: Path, dst: Path, canvas_size: int = 512, max_duration: float = 3.0
+) -> Path:
+    """用 Pillow 逐幀解碼動態 WebP 並經 pipe 轉成透明 VP9 .webm（因 FFmpeg 6.1 唔支援解碼動態 WebP）。"""
+    from PIL import Image
+
+    with Image.open(src) as im:
+        n_frames = max(1, int(getattr(im, "n_frames", 1)))
+        total_ms = 0
+        for idx in range(n_frames):
+            im.seek(idx)
+            dur = int(im.info.get("duration", 80) or 80)
+            total_ms += max(20, dur)
+
+        total_sec = max(0.2, total_ms / 1000.0)
+        clip_sec = min(total_sec, max_duration)
+        est_fps = min(30.0, max(5.0, (n_frames * (clip_sec / total_sec)) / clip_sec))
+        out_frames = max(1, int(round(clip_sec * est_fps)))
+
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "rawvideo",
+            "-pix_fmt", "rgba",
+            "-s", f"{canvas_size}x{canvas_size}",
+            "-r", f"{est_fps:.3f}",
+            "-i", "pipe:0",
+            "-an",
+            "-c:v", "libvpx-vp9",
+            "-pix_fmt", "yuva420p",
+            "-crf", "24", "-b:v", "600k",
+            "-auto-alt-ref", "0",
+            str(dst),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        stderr_bytes = b""
+        try:
+            assert proc.stdin is not None
+            for i in range(out_frames):
+                t_ratio = (
+                    (i / max(1, out_frames - 1)) * (clip_sec / total_sec)
+                    if out_frames > 1
+                    else 0.0
+                )
+                f_idx = min(n_frames - 1, int(round(t_ratio * (n_frames - 1))))
+                im.seek(f_idx)
+                frame = im.convert("RGBA")
+                frame.thumbnail((canvas_size, canvas_size), Image.Resampling.LANCZOS)
+                canvas = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
+                canvas.paste(
+                    frame,
+                    ((canvas_size - frame.width) // 2, (canvas_size - frame.height) // 2),
+                    frame,
+                )
+                frame.close()
+                raw = canvas.tobytes()
+                canvas.close()
+                del frame, canvas
+                proc.stdin.write(raw)
+                del raw
+            proc.stdin.flush()
+            proc.stdin.close()
+            proc.stdin = None
+            _, stderr_bytes = proc.communicate(timeout=60)
+        except Exception:
+            proc.kill()
+            proc.wait()
+            raise
+
+        if proc.returncode != 0:
+            raise converter.ConversionError(
+                f"動態 WebP 解碼失敗：{stderr_bytes.decode('utf-8', errors='replace')[-400:]}"
+            )
+    gc.collect()
+    return dst
+
+
+# ---------------------------------------------------------------------------
+# 編號預覽圖（Contact Sheet）串流生成同傳送
+# ---------------------------------------------------------------------------
+async def _send_contact_sheet_page(bot, chat_id: int, page) -> None:
+    caption = (
+        f"🔢 編號預覽圖 第 {page.page_num}/{page.total_pages} 頁"
+        f"（編號 {page.start_index}-{page.end_index}）"
+    )
+    try:
+        with page.path.open("rb") as fh:
+            await bot.send_photo(
+                chat_id=chat_id,
+                photo=fh,
+                caption=caption,
+                read_timeout=60,
+                write_timeout=60,
+            )
+    finally:
+        page.path.unlink(missing_ok=True)
+        gc.collect()
+
+
+async def send_tg_pack_contact_sheets(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    status: Message,
+    sess: UserSession,
+) -> None:
+    """逐張下載 TG Sticker 縮圖並串流生成多頁編號預覽圖，之後等用戶回覆編號。"""
+    from modules import selector  # 懶載入
+
+    if context.user_data.get("busy"):
+        await status.edit_text("⏳ 你上一個任務仲處理緊，請等佢完成先再試。")
+        return
+    context.user_data["busy"] = True
+
+    try:
+        sticker_set = await context.bot.get_sticker_set(sess.data["set_name"])
+    except TelegramError as e:
+        context.user_data["busy"] = False
+        await status.edit_text(f"⚠️ 讀取貼圖套件失敗：{e}")
+        return
+
+    stickers = list(sticker_set.stickers)
+    total = len(stickers)
+    sess.data["total"] = total
+    progress = ProgressMessage(status, build_set_summary(sticker_set))
+    chat_id = update.effective_chat.id
+
+    try:
+        if CONVERSION_SEMAPHORE.locked():
+            await progress.update("⏳ 系統處理緊另一個任務，預覽圖請求已加入排隊…", force=True)
+
+        async with CONVERSION_SEMAPHORE:
+            with tempfile.TemporaryDirectory(prefix="cs_tg_") as tmp_dir:
+                work_dir = Path(tmp_dir)
+                builder = selector.ContactSheetBuilder(work_dir, total_items=total)
+                await progress.update(f"🖼️ 製作緊編號預覽圖（共 {total} 張）…", force=True)
+
+                try:
+                    for idx, sticker in enumerate(stickers, start=1):
+                        if idx == 1 or idx % 8 == 0 or idx == total:
+                            await progress.update(
+                                f"🖼️ 準備縮圖 {idx}/{total}…\n{progress_bar(idx - 1, total)}"
+                            )
+                        thumb_obj = getattr(sticker, "thumbnail", None) or sticker
+                        if thumb_obj is sticker:
+                            ext = (
+                                ".tgs"
+                                if sticker.is_animated
+                                else (".webm" if sticker.is_video else ".webp")
+                            )
+                        else:
+                            ext = ".webp"
+                        thumb_path = work_dir / f"t_{idx:03d}{ext}"
+                        page = None
+                        try:
+                            tg_file = await context.bot.get_file(thumb_obj.file_id)
+                            await tg_file.download_to_drive(custom_path=thumb_path)
+                            page = await asyncio.to_thread(builder.add_from_file, idx, thumb_path)
+                        except Exception as e:
+                            logger.debug("預覽圖略過第 %d 張：%s", idx, e)
+                            page = builder.add_thumbnail(idx, None)
+                        finally:
+                            thumb_path.unlink(missing_ok=True)
+                            gc.collect()
+                        if page is not None:
+                            await _send_contact_sheet_page(context.bot, chat_id, page)
+
+                    remaining_pages = builder.finish()
+                    for page in remaining_pages:
+                        if page.path.exists():
+                            await _send_contact_sheet_page(context.bot, chat_id, page)
+                except Exception:
+                    builder.finish()
+                    raise
+
+        SESSIONS.clear_pending_selections(sess.user_id)
+        sess.data["awaiting_selection"] = True
+        await status.edit_text(
+            f"{build_set_summary(sticker_set)}\n\n"
+            f"🖼️ <b>已發送編號預覽圖（共 {total} 張）！</b>\n"
+            f"{SELECT_PROMPT_TEXT}",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    except Exception:
+        logger.exception("生成 TG 貼圖預覽圖失敗")
+        await status.edit_text("⚠️ 生成編號預覽圖失敗，請稍後再試。")
+    finally:
+        context.user_data["busy"] = False
+        gc.collect()
+
+
+async def send_threads_contact_sheets(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    status: Message,
+    sess: UserSession,
+) -> None:
+    """生成 Threads 多媒體（或單張合集切格）嘅編號預覽圖並等待用戶回覆編號。"""
+    from modules import selector, threads_scraper  # 懶載入
+
+    if context.user_data.get("busy"):
+        await status.edit_text("⏳ 你上一個任務仲處理緊，請等佢完成先再試。")
+        return
+    context.user_data["busy"] = True
+
+    data = sess.data
+    scope = data.get("selection_scope", "items")
+    summary = build_threads_summary_html(data)
+    progress = ProgressMessage(status, summary)
+    chat_id = update.effective_chat.id
+
+    try:
+        if CONVERSION_SEMAPHORE.locked():
+            await progress.update("⏳ 系統處理緊另一個任務，預覽圖請求已加入排隊…", force=True)
+
+        async with CONVERSION_SEMAPHORE:
+            with tempfile.TemporaryDirectory(prefix="cs_th_") as tmp_dir:
+                work_dir = Path(tmp_dir)
+                if scope == "sheet":
+                    from PIL import Image
+                    from modules import sheet_splitter
+
+                    item = data["items"][0]
+                    src_img_path = work_dir / "sheet_src.img"
+                    await progress.update("🖼️ 下載並分析合集圖格數中…", force=True)
+                    await asyncio.to_thread(
+                        threads_scraper.download_media_to_path, item["url"], src_img_path
+                    )
+                    det = await asyncio.to_thread(sheet_splitter.detect_sprite_sheet, src_img_path)
+                    if not det.boxes:
+                        await status.edit_text("⚠️ 未能切割此圖片，請改用單張模式或直接全部轉換。")
+                        return
+                    data["sheet_boxes"] = [[b.x0, b.y0, b.x1, b.y1] for b in det.boxes]
+                    data["sheet_bg_color"] = list(det.bg_color) if det.bg_color else None
+                    data["sheet_transparent_bg"] = det.transparent_bg
+
+                    total = len(det.boxes)
+                    builder = selector.ContactSheetBuilder(work_dir, total_items=total)
+                    await progress.update(f"🖼️ 製作緊切割編號預覽圖（共 {total} 格）…", force=True)
+                    try:
+                        with Image.open(src_img_path) as sheet_im:
+                            sheet_im.seek(0)
+                            for idx, box in enumerate(det.boxes, start=1):
+                                if idx == 1 or idx % 8 == 0 or idx == total:
+                                    await progress.update(
+                                        f"🖼️ 製作縮圖 {idx}/{total}…\n{progress_bar(idx - 1, total)}"
+                                    )
+                                cell_png = work_dir / f"c_{idx:03d}.png"
+                                page = None
+                                try:
+                                    await asyncio.to_thread(
+                                        sheet_splitter.slice_cell_to_png,
+                                        sheet_im,
+                                        box,
+                                        det.bg_color,
+                                        det.transparent_bg,
+                                        cell_png,
+                                        92,
+                                    )
+                                    page = await asyncio.to_thread(
+                                        builder.add_from_file, idx, cell_png
+                                    )
+                                except Exception as e:
+                                    logger.debug("合集預覽略過第 %d 格：%s", idx, e)
+                                    page = builder.add_thumbnail(idx, None)
+                                finally:
+                                    cell_png.unlink(missing_ok=True)
+                                    gc.collect()
+                                if page is not None:
+                                    await _send_contact_sheet_page(context.bot, chat_id, page)
+                        for page in builder.finish():
+                            if page.path.exists():
+                                await _send_contact_sheet_page(context.bot, chat_id, page)
+                    except Exception:
+                        builder.finish()
+                        raise
+                    finally:
+                        src_img_path.unlink(missing_ok=True)
+                else:
+                    items = data.get("items", [])
+                    total = len(items)
+                    builder = selector.ContactSheetBuilder(work_dir, total_items=total)
+                    await progress.update(f"🖼️ 製作緊編號預覽圖（共 {total} 個媒體）…", force=True)
+                    try:
+                        for idx, item in enumerate(items, start=1):
+                            if idx == 1 or idx % 6 == 0 or idx == total:
+                                await progress.update(
+                                    f"🖼️ 下載縮圖 {idx}/{total}…\n{progress_bar(idx - 1, total)}"
+                                )
+                            thumb_url = item.get("preview_url") or item["url"]
+                            url_path = (urlparse(thumb_url).path or "").lower()
+                            if url_path.endswith(".gif"):
+                                ext = ".gif"
+                            elif url_path.endswith(".webp"):
+                                ext = ".webp"
+                            elif item["media_type"] == "video" and not item.get("preview_url"):
+                                ext = ".mp4"
+                            else:
+                                ext = ".img"
+                            raw_path = work_dir / f"m_{idx:03d}{ext}"
+                            page = None
+                            try:
+                                await asyncio.to_thread(
+                                    threads_scraper.download_media_to_path, thumb_url, raw_path
+                                )
+                                page = await asyncio.to_thread(builder.add_from_file, idx, raw_path)
+                            except Exception as e:
+                                logger.debug("Threads 預覽略過第 %d 個：%s", idx, e)
+                                page = builder.add_thumbnail(idx, None)
+                            finally:
+                                raw_path.unlink(missing_ok=True)
+                                gc.collect()
+                            if page is not None:
+                                await _send_contact_sheet_page(context.bot, chat_id, page)
+                        for page in builder.finish():
+                            if page.path.exists():
+                                await _send_contact_sheet_page(context.bot, chat_id, page)
+                    except Exception:
+                        builder.finish()
+                        raise
+
+        SESSIONS.clear_pending_selections(sess.user_id)
+        sess.data["awaiting_selection"] = True
+        total_shown = len(data.get("sheet_boxes") or []) if scope == "sheet" else len(data.get("items", []))
+        await status.edit_text(
+            f"{summary}\n\n"
+            f"🖼️ <b>已發送編號預覽圖（共 {total_shown} 個）！</b>\n"
+            f"{SELECT_PROMPT_TEXT}",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    except Exception:
+        logger.exception("生成 Threads 預覽圖失敗")
+        await status.edit_text("⚠️ 生成編號預覽圖失敗，請稍後再試。")
+    finally:
+        context.user_data["busy"] = False
+        gc.collect()
+
+
+async def send_upload_sheet_contact_sheets(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    status: Message,
+    sess: UserSession,
+) -> None:
+    """為已上傳合集圖生成編號預覽圖並等待用戶回覆編號。"""
+    from PIL import Image
+    from modules import selector, sheet_splitter  # 懶載入
+
+    if context.user_data.get("busy"):
+        await status.edit_text("⏳ 你上一個任務仲處理緊，請等佢完成先再試。")
+        return
+    context.user_data["busy"] = True
+
+    data = sess.data
+    boxes_raw = data.get("boxes") or []
+    total = len(boxes_raw)
+    summary = build_upload_summary_html(data)
+    progress = ProgressMessage(status, summary)
+    chat_id = update.effective_chat.id
+
+    try:
+        if CONVERSION_SEMAPHORE.locked():
+            await progress.update("⏳ 系統處理緊另一個任務，預覽圖請求已加入排隊…", force=True)
+
+        async with CONVERSION_SEMAPHORE:
+            with tempfile.TemporaryDirectory(prefix="cs_up_") as tmp_dir:
+                work_dir = Path(tmp_dir)
+                src_path = work_dir / "source_image"
+                await progress.update("⬇️ 載入圖片製作預覽圖…", force=True)
+                tg_file = await context.bot.get_file(data["file_id"])
+                await tg_file.download_to_drive(custom_path=src_path)
+
+                bg_list = data.get("bg_color")
+                bg_color = (bg_list[0], bg_list[1], bg_list[2]) if bg_list else None
+                transparent_bg = bool(data.get("transparent_bg", False))
+
+                builder = selector.ContactSheetBuilder(work_dir, total_items=total)
+                await progress.update(f"🖼️ 製作緊編號預覽圖（共 {total} 格）…", force=True)
+                try:
+                    with Image.open(src_path) as sheet_im:
+                        sheet_im.seek(0)
+                        for idx, coords in enumerate(boxes_raw, start=1):
+                            if idx == 1 or idx % 8 == 0 or idx == total:
+                                await progress.update(
+                                    f"🖼️ 製作縮圖 {idx}/{total}…\n{progress_bar(idx - 1, total)}"
+                                )
+                            box = sheet_splitter.CellBox(
+                                x0=coords[0], y0=coords[1], x1=coords[2], y1=coords[3]
+                            )
+                            cell_png = work_dir / f"c_{idx:03d}.png"
+                            page = None
+                            try:
+                                await asyncio.to_thread(
+                                    sheet_splitter.slice_cell_to_png,
+                                    sheet_im,
+                                    box,
+                                    bg_color,
+                                    transparent_bg,
+                                    cell_png,
+                                    92,
+                                )
+                                page = await asyncio.to_thread(
+                                    builder.add_from_file, idx, cell_png
+                                )
+                            except Exception as e:
+                                logger.debug("合集預覽略過第 %d 格：%s", idx, e)
+                                page = builder.add_thumbnail(idx, None)
+                            finally:
+                                cell_png.unlink(missing_ok=True)
+                                gc.collect()
+                            if page is not None:
+                                await _send_contact_sheet_page(context.bot, chat_id, page)
+
+                    for page in builder.finish():
+                        if page.path.exists():
+                            await _send_contact_sheet_page(context.bot, chat_id, page)
+                except Exception:
+                    builder.finish()
+                    raise
+                finally:
+                    src_path.unlink(missing_ok=True)
+
+        SESSIONS.clear_pending_selections(sess.user_id)
+        sess.data["awaiting_selection"] = True
+        await status.edit_text(
+            f"{summary}\n\n"
+            f"🖼️ <b>已發送編號預覽圖（共 {total} 格）！</b>\n"
+            f"{SELECT_PROMPT_TEXT}",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        logger.exception("生成合集預覽圖失敗")
+        await status.edit_text("⚠️ 生成編號預覽圖失敗，請稍後再試。")
+    finally:
+        context.user_data["busy"] = False
+        gc.collect()
 
 
 async def _emit_clean_png_to_targets(
@@ -1008,11 +1539,14 @@ async def run_threads_conversion(
                     url_path = (urlparse(item["url"]).path or "").lower()
                     if url_path.endswith(".gif"):
                         ext = ".gif"
+                    elif url_path.endswith(".webp"):
+                        ext = ".webp"
                     elif media_type == "video":
                         ext = ".mp4"
                     else:
                         ext = ".img"
                     raw_path = job_dir / f"raw_{idx:03d}{ext}"
+                    norm_webm: Path | None = None
                     clean_png = job_dir / f"clean_{idx:03d}.png"
                     tg_out_path: Path | None = None
 
@@ -1023,9 +1557,19 @@ async def run_threads_conversion(
                         )
 
                         effective_type = media_type
+                        video_src_path = raw_path
                         if media_type == "video" and raw_path.suffix == ".gif":
                             if await asyncio.to_thread(_is_single_frame_gif, raw_path):
                                 effective_type = "image"
+                        elif media_type == "image" and raw_path.suffix in (".webp", ".gif", ".img"):
+                            if await asyncio.to_thread(_is_animated_pillow, raw_path):
+                                effective_type = "video"
+                                if raw_path.suffix != ".gif":
+                                    norm_webm = job_dir / f"norm_{idx:03d}.webm"
+                                    await asyncio.to_thread(
+                                        _animated_webp_to_webm, raw_path, norm_webm
+                                    )
+                                    video_src_path = norm_webm
 
                         if effective_type == "image":
                             canvas_size = (
@@ -1033,19 +1577,35 @@ async def run_threads_conversion(
                                 if (need_tg_emoji and not need_wa and not need_tg_sticker and anim_mode == "static")
                                 else 512
                             )
+                            stored_boxes = data.get("sheet_boxes") if (split_sheets and total == 1) else None
                             det = None
-                            if split_sheets and sheet_splitter is not None:
+                            if stored_boxes and sheet_splitter is not None:
+                                bg_list = data.get("sheet_bg_color")
+                                boxes_list = [
+                                    sheet_splitter.CellBox(x0=b[0], y0=b[1], x1=b[2], y1=b[3])
+                                    for b in stored_boxes
+                                ]
+                                det_bg = (bg_list[0], bg_list[1], bg_list[2]) if bg_list else None
+                                det_trans = bool(data.get("sheet_transparent_bg", False))
+                            elif split_sheets and sheet_splitter is not None:
                                 det = await asyncio.to_thread(
                                     sheet_splitter.detect_sprite_sheet, raw_path
                                 )
+                                boxes_list = det.boxes if (det.is_grid or len(det.boxes) >= 4) else []
+                                det_bg = det.bg_color
+                                det_trans = det.transparent_bg
+                            else:
+                                boxes_list = []
+                                det_bg = None
+                                det_trans = False
 
-                            if det is not None and (det.is_grid or len(det.boxes) >= 4):
+                            if boxes_list and sheet_splitter is not None:
                                 from PIL import Image
 
-                                cell_total = len(det.boxes)
+                                cell_total = len(boxes_list)
                                 with Image.open(raw_path) as sheet_im:
                                     sheet_im.seek(0)
-                                    for c_idx, box in enumerate(det.boxes, start=1):
+                                    for c_idx, box in enumerate(boxes_list, start=1):
                                         if c_idx == 1 or c_idx % 4 == 0 or c_idx == cell_total:
                                             await progress.update(
                                                 f"✂️ 切割並轉換第 {idx}/{total} 張合集（{c_idx}/{cell_total}）…\n"
@@ -1058,8 +1618,8 @@ async def run_threads_conversion(
                                                 sheet_splitter.slice_cell_to_png,
                                                 sheet_im,
                                                 box,
-                                                det.bg_color,
-                                                det.transparent_bg,
+                                                det_bg,
+                                                det_trans,
                                                 cell_png,
                                                 canvas_size,
                                             )
@@ -1106,17 +1666,17 @@ async def run_threads_conversion(
                                 ):
                                     processed_ok += 1
                         else:
-                            # 影片 / 動態 GIF 處理
+                            # 影片 / 動態 GIF / 動態 WebP 處理
                             item_succeeded = False
                             if tg_uploader is not None:
                                 tg_out_path = job_dir / f"tg_{idx:03d}.webm"
                                 if need_tg_emoji:
                                     conv = await asyncio.to_thread(
-                                        converter.convert_webm, raw_path, tg_out_path
+                                        converter.convert_webm, video_src_path, tg_out_path
                                     )
                                 else:
                                     conv = await asyncio.to_thread(
-                                        converter.convert_video_to_tg_sticker, raw_path, tg_out_path
+                                        converter.convert_video_to_tg_sticker, video_src_path, tg_out_path
                                     )
                                 if not conv.ok:
                                     raise converter.ConversionError("；".join(conv.issues))
@@ -1127,7 +1687,7 @@ async def run_threads_conversion(
                             if need_wa and wa_converter is not None:
                                 wa_dst = job_dir / f"wa_{idx:03d}.webp"
                                 wa_item = await asyncio.to_thread(
-                                    wa_converter.convert_video_to_wa_webp, raw_path, wa_dst
+                                    wa_converter.convert_video_to_wa_webp, video_src_path, wa_dst
                                 )
                                 wa_files.append(wa_item)
                                 item_succeeded = True
@@ -1140,6 +1700,8 @@ async def run_threads_conversion(
                     finally:
                         raw_path.unlink(missing_ok=True)
                         clean_png.unlink(missing_ok=True)
+                        if norm_webm is not None:
+                            norm_webm.unlink(missing_ok=True)
                         if tg_out_path is not None:
                             tg_out_path.unlink(missing_ok=True)
                         gc.collect()
@@ -1261,6 +1823,7 @@ async def run_upload_conversion(
         from modules import sheet_splitter as _sheet_splitter
 
         sheet_splitter = _sheet_splitter
+    data.pop("orig_boxes", None)
 
     summary_lines = [
         build_upload_summary_html(data),
@@ -1322,22 +1885,37 @@ async def run_upload_conversion(
                     else 512
                 )
 
-                det = None
+                split_boxes = []
+                split_bg_color = None
+                split_transparent_bg = False
                 if split_mode == "yes" and sheet_splitter is not None:
-                    det = await asyncio.to_thread(sheet_splitter.detect_sprite_sheet, src_path)
-                    if not det.boxes:
+                    stored_boxes = data.get("boxes")
+                    if stored_boxes:
+                        split_boxes = [
+                            sheet_splitter.CellBox(int(b[0]), int(b[1]), int(b[2]), int(b[3]))
+                            for b in stored_boxes
+                        ]
+                        raw_bg = data.get("bg_color")
+                        split_bg_color = tuple(int(c) for c in raw_bg) if raw_bg else None
+                        split_transparent_bg = bool(data.get("transparent_bg", False))
+                    else:
+                        det = await asyncio.to_thread(sheet_splitter.detect_sprite_sheet, src_path)
+                        split_boxes = det.boxes
+                        split_bg_color = det.bg_color
+                        split_transparent_bg = det.transparent_bg
+                    if not split_boxes:
                         notices.append("⚠️ 未能從圖中切出多格區域，已自動改用單張圖片處理。")
 
-                if det is not None and det.boxes:
+                if split_boxes:
                     from PIL import Image
 
-                    cell_total = len(det.boxes)
+                    cell_total = len(split_boxes)
                     await progress.update(
-                        f"✂️ 已偵測到 {cell_total} 格，開始逐張去背與轉檔…", force=True
+                        f"✂️ 準備處理 {cell_total} 格，開始逐張去背與轉檔…", force=True
                     )
                     with Image.open(src_path) as sheet_im:
                         sheet_im.seek(0)
-                        for idx, box in enumerate(det.boxes, start=1):
+                        for idx, box in enumerate(split_boxes, start=1):
                             if idx == 1 or idx % 4 == 0 or idx == cell_total:
                                 await progress.update(
                                     f"⏳ 處理中 {idx}/{cell_total}…\n"
@@ -1350,8 +1928,8 @@ async def run_upload_conversion(
                                     sheet_splitter.slice_cell_to_png,
                                     sheet_im,
                                     box,
-                                    det.bg_color,
-                                    det.transparent_bg,
+                                    split_bg_color,
+                                    split_transparent_bg,
                                     cell_png,
                                     canvas_size,
                                 )
@@ -1486,6 +2064,40 @@ async def run_upload_conversion(
 # ---------------------------------------------------------------------------
 # CallbackQuery Handler（處理 InlineKeyboard 點擊）
 # ---------------------------------------------------------------------------
+def _threads_next_prompt_after_items(
+    sess: UserSession, prefix_note: str = ""
+) -> tuple[str, InlineKeyboardMarkup]:
+    """根據已篩選／確認嘅 Threads 媒體內容，決定下一個設定畫面（切格／去背／輸出目標）。"""
+    data = sess.data
+    sid = sess.session_id
+    summary = build_threads_summary_html(data)
+    total_items = len(data.get("items", []))
+    has_images = data.get("image_count", 0) > 0
+    has_grid = bool(data.get("has_grid", False))
+    grid_hint_count = data.get("grid_hint_count", 0)
+    back_sel = f"th:{sid}:back_sel" if total_items > 1 else None
+
+    if has_images and has_grid:
+        return (
+            f"{summary}{prefix_note}\n\n"
+            f"🔍 <b>偵測到高解像度合集圖（約 {grid_hint_count} 格）！</b>\n"
+            "<b>步驟 1：係咪要自動切割合集圖？</b>",
+            build_split_keyboard("th", sid, is_threads=True, back_cb=back_sel),
+        )
+    if has_images:
+        return (
+            f"{summary}{prefix_note}\n\n"
+            "<b>步驟 1 / 3：請選擇圖片去背模式</b>\n"
+            "（透明 PNG 會自動跳過去背；影片會直接轉檔）",
+            build_bg_keyboard("th", sid, back_cb=back_sel),
+        )
+    return (
+        f"{summary}{prefix_note}\n\n"
+        "<b>帖文只有影片／動態貼圖，請選擇輸出目標：</b>",
+        build_output_keyboard("th", sid, back_cb=back_sel),
+    )
+
+
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not query or not query.data:
@@ -1503,35 +2115,112 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.answer("⏱ 呢個選項已經過期（超過 15 分鐘），請重新傳送連結或貼圖。", show_alert=True)
         return
 
-    # --- Feature 1: TG Sticker Pack 目標選擇 ---
+    # --- Feature 1: TG Sticker Pack 目標選擇（支援編號預覽圖篩選） ---
     if prefix == "tg" and sess.kind == "tg_pack":
         action = parts[2]
-        if context.user_data.get("busy"):
-            await query.answer("⏳ 你仲有任務處理緊，請稍候。", show_alert=True)
-            return
-        await query.answer()
-        SESSIONS.delete(sid)
+        if action == "sel" and len(parts) >= 4:
+            choice = parts[3]
+            if choice == "pick":
+                if context.user_data.get("busy"):
+                    await query.answer("⏳ 你仲有任務處理緊，請稍候。", show_alert=True)
+                    return
+                await query.answer()
+                await send_tg_pack_contact_sheets(update, context, query.message, sess)
+                return
+            if choice == "all":
+                await query.answer()
+                sess.data["selected_indices"] = None
+                sess.data["awaiting_selection"] = False
+                set_name = sess.data["set_name"]
+                try:
+                    sticker_set = await context.bot.get_sticker_set(set_name)
+                except TelegramError as e:
+                    await query.message.edit_text(f"⚠️ 讀取貼圖套件失敗：{e}")
+                    return
+                total = len(sticker_set.stickers)
+                sess.data["total"] = total
+                await query.message.edit_text(
+                    f"{build_set_summary(sticker_set)}\n\n"
+                    f"✅ <b>已選擇全部 {total} 張貼圖，請選擇想轉換嘅目標格式：</b>",
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=build_tg_target_keyboard(
+                        sid, back_cb=f"tg:{sid}:back_sel" if total > 1 else None
+                    ),
+                )
+                return
 
-        set_name = sess.data["set_name"]
-        try:
-            sticker_set = await context.bot.get_sticker_set(set_name)
-        except TelegramError as e:
-            await query.message.edit_text(f"⚠️ 讀取貼圖套件失敗：{e}")
-            return
-
-        if action == "emoji":
-            await convert_and_upload(
-                update,
-                context,
-                query.message,
-                stickers=list(sticker_set.stickers),
-                source_name=sticker_set.name,
-                source_title=sticker_set.title,
-                header=build_set_summary(sticker_set),
+        if action == "back_sel":
+            await query.answer()
+            sess.data["awaiting_selection"] = False
+            set_name = sess.data["set_name"]
+            try:
+                sticker_set = await context.bot.get_sticker_set(set_name)
+            except TelegramError as e:
+                await query.message.edit_text(f"⚠️ 讀取貼圖套件失敗：{e}")
+                return
+            total = len(sticker_set.stickers)
+            sess.data["total"] = total
+            await query.message.edit_text(
+                f"{build_set_summary(sticker_set)}\n\n"
+                f"👇 <b>呢套貼圖有 {total} 張，你想全部轉定自選編號？</b>",
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=build_select_choice_keyboard("tg", sid, total),
             )
-        elif action == "wa":
-            await convert_tg_pack_to_whatsapp(update, context, query.message, sticker_set)
-        return
+            return
+
+        if action in ("emoji", "wa"):
+            if context.user_data.get("busy"):
+                await query.answer("⏳ 你仲有任務處理緊，請稍候。", show_alert=True)
+                return
+            await query.answer()
+            sess.data["awaiting_selection"] = False
+            SESSIONS.delete(sid)
+
+            set_name = sess.data["set_name"]
+            try:
+                sticker_set = await context.bot.get_sticker_set(set_name)
+            except TelegramError as e:
+                await query.message.edit_text(f"⚠️ 讀取貼圖套件失敗：{e}")
+                return
+
+            all_stickers = list(sticker_set.stickers)
+            selected_indices = sess.data.get("selected_indices")
+            if selected_indices:
+                chosen = [
+                    all_stickers[i - 1]
+                    for i in selected_indices
+                    if 1 <= i <= len(all_stickers)
+                ]
+            else:
+                chosen = all_stickers
+            if not chosen:
+                await query.message.edit_text("⚠️ 冇可轉換嘅貼圖，請重新傳送套件。")
+                return
+
+            if action == "emoji":
+                header = build_set_summary(sticker_set)
+                if selected_indices and len(chosen) != len(all_stickers):
+                    header += f"\n\n✂️ <b>已自選保留：</b>{len(chosen)} / {len(all_stickers)} 張"
+                await convert_and_upload(
+                    update,
+                    context,
+                    query.message,
+                    stickers=chosen,
+                    source_name=sticker_set.name,
+                    source_title=sticker_set.title,
+                    header=header,
+                )
+            else:
+                await convert_tg_pack_to_whatsapp(
+                    update,
+                    context,
+                    query.message,
+                    sticker_set,
+                    stickers_override=chosen if selected_indices else None,
+                )
+            return
 
     # --- Feature 2: Threads 步驟式互動 ---
     if prefix == "th" and sess.kind == "threads":
@@ -1539,23 +2228,109 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         summary = build_threads_summary_html(sess.data)
         has_images = sess.data.get("image_count", 0) > 0
         has_grid = bool(sess.data.get("has_grid", False))
+        items_count = len(sess.data.get("items", []))
+        back_items_sel = f"th:{sid}:back_sel" if items_count > 1 else None
+
+        if step == "sel" and len(parts) >= 4:
+            choice = parts[3]
+            scope = sess.data.get("selection_scope", "items")
+            if choice == "pick":
+                if context.user_data.get("busy"):
+                    await query.answer("⏳ 你仲有任務處理緊，請稍候。", show_alert=True)
+                    return
+                await query.answer()
+                await send_threads_contact_sheets(update, context, query.message, sess)
+                return
+            if choice == "all":
+                await query.answer()
+                sess.data["awaiting_selection"] = False
+                if scope == "sheet":
+                    sess.data["sheet_boxes"] = None
+                    grid_cnt = sess.data.get("grid_hint_count", 0)
+                    await query.message.edit_text(
+                        f"{summary}\n"
+                        f"<b>已選格數：</b>全部（約 {grid_cnt} 格）\n\n"
+                        "<b>請選擇動態效果：</b>",
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                        reply_markup=build_anim_keyboard(
+                            "th", sid, back_cb=f"th:{sid}:back_sel"
+                        ),
+                    )
+                else:
+                    msg_text, markup = _threads_next_prompt_after_items(
+                        sess, f"\n\n✅ <b>已選擇全部 {items_count} 個媒體！</b>"
+                    )
+                    await query.message.edit_text(
+                        msg_text,
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                        reply_markup=markup,
+                    )
+                return
+
+        if step == "back_sel":
+            await query.answer()
+            sess.data["awaiting_selection"] = False
+            scope = sess.data.get("selection_scope", "items")
+            if scope == "sheet":
+                sess.data["sheet_boxes"] = None
+                grid_cnt = sess.data.get("grid_hint_count", 2)
+                await query.message.edit_text(
+                    f"{summary}\n"
+                    "<b>合集切割：</b>✂️ 自動切割成多張\n\n"
+                    f"👇 <b>預估可切成約 {grid_cnt} 格，你想全部轉定出編號預覽圖自選？</b>",
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=build_select_choice_keyboard(
+                        "th", sid, grid_cnt, back_cb=f"th:{sid}:back_split"
+                    ),
+                )
+            else:
+                await query.message.edit_text(
+                    f"{summary}\n\n"
+                    f"👇 <b>呢條帖文共有 {items_count} 個媒體，你想全部轉定自選編號？</b>",
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=build_select_choice_keyboard("th", sid, items_count),
+                )
+            return
 
         if step == "split" and len(parts) >= 4:
             choice = parts[3]
             await query.answer()
+            sess.data["awaiting_selection"] = False
             if choice == "yes":
                 sess.data["split_sheets"] = True
                 sess.data["bg_mode"] = "local"
-                await query.message.edit_text(
-                    f"{summary}\n"
-                    "<b>合集切割：</b>✂️ 自動切割成多張\n\n"
-                    "<b>請選擇動態效果：</b>",
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
-                    reply_markup=build_anim_keyboard("th", sid, back_cb=f"th:{sid}:back_split"),
-                )
+                sess.data["sheet_boxes"] = None
+                grid_cnt = sess.data.get("grid_hint_count", 0)
+                if items_count == 1 and grid_cnt > 1:
+                    sess.data["selection_scope"] = "sheet"
+                    await query.message.edit_text(
+                        f"{summary}\n"
+                        "<b>合集切割：</b>✂️ 自動切割成多張\n\n"
+                        f"👇 <b>預估可切成約 {grid_cnt} 格，你想全部轉定出編號預覽圖自選？</b>",
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                        reply_markup=build_select_choice_keyboard(
+                            "th", sid, grid_cnt, back_cb=f"th:{sid}:back_split"
+                        ),
+                    )
+                else:
+                    sess.data["selection_scope"] = "items"
+                    await query.message.edit_text(
+                        f"{summary}\n"
+                        "<b>合集切割：</b>✂️ 自動切割成多張\n\n"
+                        "<b>請選擇動態效果：</b>",
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                        reply_markup=build_anim_keyboard("th", sid, back_cb=f"th:{sid}:back_split"),
+                    )
             else:
                 sess.data["split_sheets"] = False
+                sess.data["selection_scope"] = "items"
+                sess.data["sheet_boxes"] = None
                 await query.message.edit_text(
                     f"{summary}\n"
                     "<b>合集切割：</b>🖼️ 保留單張\n\n"
@@ -1580,12 +2355,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                         parse_mode=ParseMode.HTML,
                         disable_web_page_preview=True,
                         reply_markup=build_bg_keyboard(
-                            "th", sid, back_cb=f"th:{sid}:back_split" if has_grid else None
+                            "th", sid, back_cb=f"th:{sid}:back_split" if has_grid else back_items_sel
                         ),
                     )
                     return
 
             await query.answer()
+            sess.data["awaiting_selection"] = False
             sess.data["bg_mode"] = mode
             await query.message.edit_text(
                 f"{summary}\n"
@@ -1600,6 +2376,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if step == "anim" and len(parts) >= 4:
             anim_mode = parts[3]
             await query.answer()
+            sess.data["awaiting_selection"] = False
             sess.data["anim_mode"] = anim_mode
             mode_info = (
                 "<b>合集切割：</b>✂️ 自動切割成多張"
@@ -1619,31 +2396,42 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         if step == "back_split":
             await query.answer()
+            sess.data["awaiting_selection"] = False
+            sess.data["selection_scope"] = "items"
+            sess.data["sheet_boxes"] = None
             await query.message.edit_text(
                 f"{summary}\n\n"
                 f"🔍 <b>偵測到高解像度合集圖（約 {sess.data.get('grid_hint_count', 0)} 格）！</b>\n"
                 "<b>步驟 1：係咪要自動切割合集圖？</b>",
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
-                reply_markup=build_split_keyboard("th", sid, is_threads=True),
+                reply_markup=build_split_keyboard("th", sid, is_threads=True, back_cb=back_items_sel),
             )
             return
 
         if step in ("back", "back_bg"):
             await query.answer()
+            sess.data["awaiting_selection"] = False
             await query.message.edit_text(
                 f"{summary}\n\n<b>請選擇圖片去背模式：</b>",
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
                 reply_markup=build_bg_keyboard(
-                    "th", sid, back_cb=f"th:{sid}:back_split" if has_grid else None
+                    "th", sid, back_cb=f"th:{sid}:back_split" if has_grid else back_items_sel
                 ),
             )
             return
 
         if step == "back_anim":
             await query.answer()
-            back_cb = f"th:{sid}:back_split" if sess.data.get("split_sheets") else f"th:{sid}:back_bg"
+            sess.data["awaiting_selection"] = False
+            if sess.data.get("split_sheets"):
+                if sess.data.get("selection_scope") == "sheet":
+                    back_cb = f"th:{sid}:back_sel"
+                else:
+                    back_cb = f"th:{sid}:back_split"
+            else:
+                back_cb = f"th:{sid}:back_bg"
             await query.message.edit_text(
                 f"{summary}\n\n<b>請選擇動態效果：</b>",
                 parse_mode=ParseMode.HTML,
@@ -1657,6 +2445,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             if context.user_data.get("busy"):
                 await query.answer("⏳ 你仲有任務處理緊，請稍候。", show_alert=True)
                 return
+            sess.data["awaiting_selection"] = False
             await query.answer()
             await run_threads_conversion(update, context, query.message, sess, target)
             return
@@ -1666,19 +2455,82 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         step = parts[2]
         summary = build_upload_summary_html(sess.data)
 
+        if step == "sel" and len(parts) >= 4:
+            choice = parts[3]
+            if choice == "pick":
+                if context.user_data.get("busy"):
+                    await query.answer("⏳ 你仲有任務處理緊，請稍候。", show_alert=True)
+                    return
+                await query.answer()
+                await send_upload_sheet_contact_sheets(update, context, query.message, sess)
+                return
+            if choice == "all":
+                await query.answer()
+                sess.data["awaiting_selection"] = False
+                orig_boxes = sess.data.get("orig_boxes")
+                if orig_boxes is not None:
+                    sess.data["boxes"] = list(orig_boxes)
+                box_count = len(sess.data.get("boxes") or [])
+                await query.message.edit_text(
+                    f"{summary}\n"
+                    f"<b>已選格數：</b>全部 {box_count} 格\n\n"
+                    "<b>步驟 2 / 3：請選擇動態效果</b>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=build_anim_keyboard(
+                        "up", sid, back_cb=f"up:{sid}:back_sel"
+                    ),
+                )
+                return
+
+        if step == "back_sel":
+            await query.answer()
+            sess.data["awaiting_selection"] = False
+            orig_boxes = sess.data.get("orig_boxes")
+            if orig_boxes is not None:
+                sess.data["boxes"] = list(orig_boxes)
+            box_count = len(sess.data.get("boxes") or [])
+            await query.message.edit_text(
+                f"{summary}\n"
+                "<b>已選模式：</b>✂️ 自動切割合集圖 (變多張)\n\n"
+                f"👇 <b>共偵測到 {box_count} 格，你想全部轉定出編號預覽圖自選？</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_select_choice_keyboard(
+                    "up", sid, box_count, back_cb=f"up:{sid}:back_split"
+                ),
+            )
+            return
+
         if step == "split" and len(parts) >= 4:
             choice = parts[3]
             await query.answer()
+            sess.data["awaiting_selection"] = False
             sess.data["split_mode"] = choice
             if choice == "yes":
                 sess.data["bg_mode"] = "local"
-                await query.message.edit_text(
-                    f"{summary}\n"
-                    "<b>已選模式：</b>✂️ 自動切割合集圖 (變多張)\n\n"
-                    "<b>步驟 2 / 3：請選擇動態效果</b>",
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=build_anim_keyboard("up", sid, back_cb=f"up:{sid}:back_split"),
-                )
+                orig_boxes = sess.data.get("orig_boxes")
+                if orig_boxes is not None:
+                    sess.data["boxes"] = list(orig_boxes)
+                box_count = len(sess.data.get("boxes") or [])
+                if box_count > 1:
+                    await query.message.edit_text(
+                        f"{summary}\n"
+                        "<b>已選模式：</b>✂️ 自動切割合集圖 (變多張)\n\n"
+                        f"👇 <b>共偵測到 {box_count} 格，你想全部轉定出編號預覽圖自選？</b>",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=build_select_choice_keyboard(
+                            "up", sid, box_count, back_cb=f"up:{sid}:back_split"
+                        ),
+                    )
+                else:
+                    await query.message.edit_text(
+                        f"{summary}\n"
+                        "<b>已選模式：</b>✂️ 自動切割合集圖 (變多張)\n\n"
+                        "<b>步驟 2 / 3：請選擇動態效果</b>",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=build_anim_keyboard(
+                            "up", sid, back_cb=f"up:{sid}:back_split"
+                        ),
+                    )
             else:
                 await query.message.edit_text(
                     f"{summary}\n"
@@ -1706,6 +2558,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                     return
 
             await query.answer()
+            sess.data["awaiting_selection"] = False
             sess.data["bg_mode"] = mode
             await query.message.edit_text(
                 f"{summary}\n"
@@ -1719,6 +2572,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if step == "anim" and len(parts) >= 4:
             anim_mode = parts[3]
             await query.answer()
+            sess.data["awaiting_selection"] = False
             sess.data["anim_mode"] = anim_mode
             split_mode = sess.data.get("split_mode", "no")
             mode_line = (
@@ -1738,6 +2592,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         if step == "back_split":
             await query.answer()
+            sess.data["awaiting_selection"] = False
             await query.message.edit_text(
                 f"{summary}\n\n<b>步驟 1：請選擇處理方式</b>",
                 parse_mode=ParseMode.HTML,
@@ -1747,6 +2602,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         if step == "back_bg":
             await query.answer()
+            sess.data["awaiting_selection"] = False
             await query.message.edit_text(
                 f"{summary}\n\n<b>請選擇去背模式：</b>",
                 parse_mode=ParseMode.HTML,
@@ -1756,11 +2612,16 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
         if step == "back_anim":
             await query.answer()
-            back_cb = (
-                f"up:{sid}:back_split"
-                if sess.data.get("split_mode") == "yes"
-                else f"up:{sid}:back_bg"
-            )
+            sess.data["awaiting_selection"] = False
+            if sess.data.get("split_mode") == "yes":
+                orig_or_cur = sess.data.get("orig_boxes") or sess.data.get("boxes") or []
+                back_cb = (
+                    f"up:{sid}:back_sel"
+                    if len(orig_or_cur) > 1
+                    else f"up:{sid}:back_split"
+                )
+            else:
+                back_cb = f"up:{sid}:back_bg"
             await query.message.edit_text(
                 f"{summary}\n\n<b>請選擇動態效果：</b>",
                 parse_mode=ParseMode.HTML,
@@ -1773,6 +2634,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             if context.user_data.get("busy"):
                 await query.answer("⏳ 你仲有任務處理緊，請稍候。", show_alert=True)
                 return
+            sess.data["awaiting_selection"] = False
             await query.answer()
             await run_upload_conversion(update, context, query.message, sess, target)
             return
@@ -1793,6 +2655,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "   → 自動偵測 5×8 等多格合集並逐格去背切割，仲可加「郁吓郁吓」動態效果！\n\n"
         "3️⃣ 貼上任何公開 Threads 帖文連結（threads.net / threads.com）\n"
         "   → 自動抓取主帖＋樓主自回串媒體，一鍵整成 TG Sticker / Custom Emoji / WhatsApp！\n\n"
+        "🔢 超過 1 張時可揀「出編號預覽圖自選」，直接回覆編號（如 1-29）精准篩選！\n\n"
         "輸入 /help 睇詳細說明。"
     )
 
@@ -1811,6 +2674,9 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "【功能 3：Threads 公開帖文變貼圖】\n"
         "• 貼上 threads.net / threads.com 公開帖文連結（支援樓主自回串與合集圖偵測）\n"
         "• 支援去背（⚡純色極速 / 🪄AI API / 🖼️原圖）同自動動態效果\n\n"
+        "【功能 4：編號預覽圖精准自選】\n"
+        "• 任何多於 1 張嘅來源（TG 套件 / Threads / 切割合集）都支援「🔢 出編號預覽圖自選」\n"
+        "• 回覆如 1-29 或 1-15, 18, 20-29（回覆 all 全選 / cancel 取消）\n\n"
         "支援格式：🎬 影片 .webm/.mp4｜✨ 向量 .tgs｜🖼 靜態圖片"
     )
 
@@ -1873,6 +2739,9 @@ async def on_image_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     finally:
         gc.collect()
 
+    user_id = user.id if user else 0
+    SESSIONS.clear_pending_selections(user_id)
+    boxes_raw = [[b.x0, b.y0, b.x1, b.y1] for b in det.boxes]
     sess_data = {
         "file_id": file_id,
         "title": title,
@@ -1882,12 +2751,17 @@ async def on_image_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         "detected_count": len(det.boxes),
         "rows": det.rows,
         "cols": det.cols,
+        "boxes": list(boxes_raw),
+        "orig_boxes": boxes_raw,
+        "bg_color": list(det.bg_color) if det.bg_color else None,
+        "transparent_bg": det.transparent_bg,
         "split_mode": "yes" if det.is_grid else "no",
         "bg_mode": "local",
         "anim_mode": "static",
+        "awaiting_selection": False,
     }
     sess = SESSIONS.create(
-        user_id=user.id if user else 0,
+        user_id=user_id,
         kind="upload",
         data=sess_data,
     )
@@ -1897,6 +2771,129 @@ async def on_image_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         parse_mode=ParseMode.HTML,
         reply_markup=build_split_keyboard("up", sess.session_id, is_threads=False),
     )
+
+
+async def _handle_selection_reply(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    sess: UserSession,
+    text: str,
+) -> None:
+    """解析用戶回覆嘅編號範圍，立即篩選並進入下一步選單。"""
+    from modules import selector  # 懶載入
+
+    message = update.effective_message
+    if sess.kind == "tg_pack":
+        total = int(sess.data.get("total", 0))
+    elif sess.kind == "threads":
+        if sess.data.get("selection_scope") == "sheet":
+            total = len(sess.data.get("sheet_boxes") or [])
+        else:
+            total = len(sess.data.get("items") or [])
+    elif sess.kind == "upload":
+        total = len(sess.data.get("boxes") or [])
+    else:
+        total = 0
+
+    if total <= 0:
+        sess.data["awaiting_selection"] = False
+        SESSIONS.delete(sess.session_id)
+        await message.reply_text("⚠️ 搵唔到可供篩選嘅項目，請重新傳送連結或圖片。")
+        return
+
+    try:
+        sel_res = selector.parse_selection(text, total)
+    except selector.SelectionParseError as e:
+        await message.reply_text(
+            f"⚠️ {html.escape(str(e))}\n\n{SELECT_PROMPT_TEXT}",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if sel_res.action == "cancel":
+        sess.data["awaiting_selection"] = False
+        SESSIONS.delete(sess.session_id)
+        await message.reply_text("❌ 已取消今次篩選。需要時可以重新傳送貼圖、圖片或連結。")
+        return
+
+    indices = sel_res.indices
+    chosen_count = len(indices)
+    idx_summary = selector.format_index_summary(indices)
+    sess.data["awaiting_selection"] = False
+
+    if sess.kind == "tg_pack":
+        sess.data["selected_indices"] = None if chosen_count == total else indices
+        gc.collect()
+        await message.reply_text(
+            f"✅ <b>已選擇編號：</b><code>{html.escape(idx_summary)}</code>"
+            f"（共 {chosen_count}/{total} 張）\n\n"
+            "👇 <b>請選擇想轉換嘅目標格式：</b>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=build_tg_target_keyboard(
+                sess.session_id, back_cb=f"tg:{sess.session_id}:back_sel"
+            ),
+        )
+        return
+
+    if sess.kind == "threads":
+        if sess.data.get("selection_scope") == "sheet":
+            old_boxes = sess.data.get("sheet_boxes") or []
+            sess.data["sheet_boxes"] = [old_boxes[i - 1] for i in indices]
+            del old_boxes
+            gc.collect()
+            summary = build_threads_summary_html(sess.data)
+            await message.reply_text(
+                f"{summary}\n"
+                f"<b>已選格數：</b><code>{html.escape(idx_summary)}</code>"
+                f"（共 {chosen_count}/{total} 格）\n\n"
+                "<b>請選擇動態效果：</b>",
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=build_anim_keyboard(
+                    "th", sess.session_id, back_cb=f"th:{sess.session_id}:back_sel"
+                ),
+            )
+            return
+
+        old_items = sess.data.get("items") or []
+        new_items = [old_items[i - 1] for i in indices]
+        sess.data["items"] = new_items
+        del old_items
+        sess.data["total_count"] = len(new_items)
+        sess.data["image_count"] = sum(1 for it in new_items if it["media_type"] == "image")
+        sess.data["video_count"] = sum(1 for it in new_items if it["media_type"] == "video")
+        sess.data["self_reply_count"] = sum(1 for it in new_items if it.get("from_self_reply"))
+        sess.data["main_post_count"] = len(new_items) - sess.data["self_reply_count"]
+        gc.collect()
+        msg_text, markup = _threads_next_prompt_after_items(
+            sess,
+            f"\n<b>已選編號：</b><code>{html.escape(idx_summary)}</code>（共 {chosen_count}/{total} 個）",
+        )
+        await message.reply_text(
+            msg_text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=markup,
+        )
+        return
+
+    if sess.kind == "upload":
+        old_boxes = sess.data.get("boxes") or []
+        sess.data["boxes"] = [old_boxes[i - 1] for i in indices]
+        del old_boxes
+        gc.collect()
+        summary = build_upload_summary_html(sess.data)
+        await message.reply_text(
+            f"{summary}\n"
+            f"<b>已選格數：</b><code>{html.escape(idx_summary)}</code>"
+            f"（共 {chosen_count}/{total} 格）\n\n"
+            "<b>步驟 2 / 3：請選擇動態效果</b>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=build_anim_keyboard(
+                "up", sess.session_id, back_cb=f"up:{sess.session_id}:back_sel"
+            ),
+        )
+        return
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1910,6 +2907,12 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     threads_url = extract_threads_url_light(text)
     if threads_url:
         await handle_threads_url(update, context, threads_url)
+        return
+
+    user = update.effective_user
+    pending = SESSIONS.get_pending_selection(user.id if user else 0)
+    if pending:
+        await _handle_selection_reply(update, context, pending, text)
         return
 
     await update.effective_message.reply_text(
