@@ -531,6 +531,195 @@ class TestThreadsScraper(unittest.TestCase):
         self.assertNotIn("https://cdn.example.com/commenter.jpg", urls)
         self.assertNotIn("https://cdn.example.com/img1_low.jpg?sig=1", urls)
 
+    def test_share_url_detection_and_strip_query_params(self) -> None:
+        import main
+        from modules import threads_scraper
+
+        share_cases = [
+            "https://www.threads.com/share/AbCdEf123?hpir=1&http_ref=xyz",
+            "https://threads.net/share/ZyXw987/",
+        ]
+        for url in share_cases:
+            self.assertEqual(threads_scraper.extract_threads_url(url), url)
+            self.assertEqual(main.extract_threads_url_light(url), url)
+            self.assertTrue(threads_scraper.is_share_or_short_url(url))
+            parsed = threads_scraper.parse_threads_url(url)
+            self.assertIsNotNone(parsed)
+            self.assertIsNone(parsed[0])
+
+        dirty = "https://www.threads.com/@chebbychebs/post/DdJVWGplKaZ?hpir=1&http_ref=eyJ0cyI6MX0="
+        self.assertEqual(
+            threads_scraper.strip_query_params(dirty),
+            "https://www.threads.com/@chebbychebs/post/DdJVWGplKaZ",
+        )
+        self.assertEqual(
+            threads_scraper.strip_query_params("https://www.threads.com/@u/post/CODE/embed/?foo=bar"),
+            "https://www.threads.com/@u/post/CODE",
+        )
+
+    def test_layer1_embed_reply_inline_stickers_and_photo_filtering(self) -> None:
+        from modules import threads_scraper
+
+        reply_embed_html = """
+        <html><body>
+          <div class="Embed">
+            <div class="OuterContainer OuterContainerFollowButton">
+              <div class="AvatarContainer">
+                <img class="img" alt="janawong7" src="https://scontent.cdninstagram.com/v/t51.2885-19/parent_s150x150.jpg?profile_pic=1" />
+              </div>
+              <img class="InlineSticker" src="https://media4.giphy.com/media/v1.abc/ParentStickerId/200.gif" />
+            </div>
+            <div class="OuterContainer OuterContainerFull OuterContainerFollowButton">
+              <div class="AvatarContainer">
+                <img class="img" alt="chebbychebs" src="https://scontent.cdninstagram.com/v/t51.2885-19/3578_n.jpg?stp=dst-jpg_s150x150_tt6" />
+              </div>
+              <img class="InlineSticker" src="https://media2.giphy.com/media/v1.tok1/StickerAAA/200.gif" />
+              <img class="InlineSticker" src="https://media3.giphy.com/media/v1.tok2/StickerAAA/200.gif" />
+              <img class="InlineSticker" src="https://media1.giphy.com/media/v1.tok3/StickerBBB/200.gif" />
+              <img class="icon" src="https://static.cdninstagram.com/rsrc.php/v4/icon.png" />
+            </div>
+          </div>
+        </body></html>
+        """
+        res = threads_scraper.parse_threads_embed_html(
+            reply_embed_html,
+            target_url="https://www.threads.com/@chebbychebs/post/DdJVWGplKaZ",
+            target_code="DdJVWGplKaZ",
+            hint_username="chebbychebs",
+        )
+        self.assertEqual(res.op_username, "chebbychebs")
+        self.assertEqual(len(res.items), 2)
+        urls = [it.url for it in res.items]
+        self.assertIn("https://media2.giphy.com/media/v1.tok1/StickerAAA/200.gif", urls)
+        self.assertIn("https://media1.giphy.com/media/v1.tok3/StickerBBB/200.gif", urls)
+        # Parent post sticker & avatars/icons must NOT leak in
+        self.assertNotIn("ParentStickerId", "".join(urls))
+        self.assertNotIn("s150x150", "".join(urls))
+
+        photo_video_embed_html = """
+        <html><body>
+          <div class="OuterContainer OuterContainerFull">
+            <div class="AvatarContainer">
+              <img class="img" alt="photo_op" src="https://scontent.cdninstagram.com/v/t51.82787-19/avatar.jpg" />
+            </div>
+            <img width="32" height="32" src="https://scontent.cdninstagram.com/tiny_badge.png" />
+            <div class="SoloMediaContainer">
+              <img class="img" srcset="https://scontent.cdninstagram.com/v/t51.82787-15/pic_640.jpg 640w, https://scontent.cdninstagram.com/v/t51.82787-15/pic_1080.jpg 1080w" src="https://scontent.cdninstagram.com/v/t51.82787-15/pic_640.jpg" />
+            </div>
+            <video poster="https://scontent.cdninstagram.com/v/t51.82787-15/poster.jpg">
+              <source src="https://scontent.cdninstagram.com/v/t50.2886-16/clip.mp4?efg=1" type="video/mp4" />
+            </video>
+          </div>
+        </body></html>
+        """
+        res2 = threads_scraper.parse_threads_embed_html(
+            photo_video_embed_html,
+            target_url="https://www.threads.com/@photo_op/post/P123",
+            target_code="P123",
+            hint_username="photo_op",
+        )
+        self.assertEqual(len(res2.items), 2)
+        self.assertEqual(res2.video_count, 1)
+        self.assertEqual(res2.image_count, 1)
+        self.assertEqual(res2.items[0].url, "https://scontent.cdninstagram.com/v/t50.2886-16/clip.mp4?efg=1")
+        self.assertEqual(res2.items[1].url, "https://scontent.cdninstagram.com/v/t51.82787-15/pic_1080.jpg")
+
+    def test_layer2_reply_code_lock_and_inline_stickers(self) -> None:
+        from modules import threads_scraper
+
+        payload = {
+            "require": [
+                [
+                    "S", "h", None,
+                    [
+                        {
+                            "__bbox": {
+                                "result": {
+                                    "data": {
+                                        "media": {
+                                            "pk": "999",
+                                            "code": "DdJVWGplKaZ",
+                                            "user": {"username": "chebbychebs"},
+                                            "image_versions2": {"candidates": []},
+                                            "video_versions": None,
+                                            "text_post_app_info": {
+                                                "text_fragments": {
+                                                    "fragments": [
+                                                        {
+                                                            "fragment_type": "inline_sticker",
+                                                            "inline_sticker_fragment": {
+                                                                "sticker_id": "be36MRlS7z67wedeJA",
+                                                                "sticker_url": "https://media2.giphy.com/media/v1.Y2lk/be36MRlS7z67wedeJA/200.gif",
+                                                            },
+                                                        },
+                                                        {
+                                                            "fragment_type": "inline_sticker",
+                                                            "inline_sticker_fragment": {
+                                                                "sticker_id": "be36MRlS7z67wedeJA",
+                                                                "sticker_url": "https://media0.giphy.com/media/v1.Other/be36MRlS7z67wedeJA/200.gif",
+                                                            },
+                                                        },
+                                                    ]
+                                                }
+                                            },
+                                        },
+                                        "other_post": {
+                                            "pk": "111",
+                                            "code": "PARENT_CODE",
+                                            "user": {"username": "janawong7"},
+                                            "image_versions2": {
+                                                "candidates": [
+                                                    {"url": "https://scontent.cdninstagram.com/parent.jpg", "width": 1080, "height": 1080}
+                                                ]
+                                            },
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    ],
+                ]
+            ]
+        }
+        html_doc = f'<script type="application/json">{json.dumps(payload)}</script>'
+        res = threads_scraper.parse_threads_html(
+            html_doc,
+            target_url="https://www.threads.com/@chebbychebs/post/DdJVWGplKaZ",
+            target_code="DdJVWGplKaZ",
+            hint_username="chebbychebs",
+        )
+        self.assertEqual(res.op_username, "chebbychebs")
+        self.assertEqual(len(res.items), 1)
+        self.assertEqual(res.items[0].media_type, "video")
+        self.assertIn("be36MRlS7z67wedeJA", res.items[0].url)
+
+    def test_layer3_debug_log_on_empty_layers(self) -> None:
+        from modules import threads_scraper
+
+        class DummyResp:
+            def __init__(self, status_code=200, url="https://www.threads.com/@u/post/XYZ", text="<html><body>empty</body></html>"):
+                self.status_code = status_code
+                self.url = url
+                self.text = text
+
+        class DummySession:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def get(self, url, **kwargs):
+                return DummyResp(url=url)
+
+        with mock.patch.object(threads_scraper, "_create_session", return_value=DummySession()):
+            with self.assertLogs("sticker_bot.threads_scraper", level="WARNING") as cm:
+                res = threads_scraper.scrape_threads_post("https://www.threads.com/@u/post/XYZ?hpir=1")
+                self.assertEqual(len(res.items), 0)
+            joined = "\n".join(cm.output)
+            self.assertIn("embed[0]", joined)
+            self.assertIn("standard[0]", joined)
+            self.assertIn("html_len", joined)
+            self.assertIn("login_wall", joined)
+
 
 class TestLazyImportsAndIntegration(unittest.TestCase):
     def test_main_does_not_eagerly_import_heavy_modules(self) -> None:

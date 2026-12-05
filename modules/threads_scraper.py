@@ -1,38 +1,44 @@
 """
-modules/threads_scraper.py — Threads 公開帖文媒體擷取模組（免登入）。
+modules/threads_scraper.py — Threads 公開帖文媒體擷取模組（免登入，三層備援架構）。
 
 特點：
-  • 使用 curl_cffi (impersonate="chrome") 模擬瀏覽器 TLS 指紋，無需 Playwright / Chromium
-  • 支援 threads.com / threads.net 各類連結（含 ?xmt=... 與手機分享連結）
-  • 解析頁面內嵌 <script type="application/json"> / RelayPrefetchedStreamCache
-  • Schema-Resilient 遞迴 JSON Walker：自動擷取 carousel_media / image_versions2 / video_versions，
-    永遠挑選最高解像度版本
-  • 支援樓主自回串（OP Self-Reply Chain）：只收集同原帖樓主 username 相同嘅回覆媒體，
-    自動略過其他留言者並去重
+  • 網址標準化：支援 threads.com / threads.net / /share/... / /t/...，自動追蹤跳轉並清除所有 query parameters
+  • IPv4 + 瞬斷重試：使用 curl_cffi (impersonate="chrome", CurlOpt.IPRESOLVE=1) 模擬瀏覽器 TLS 指紋，
+    避開容器環境 IPv6 DNS 超時問題
+  • 第一層（/embed 公開嵌入頁）：最抗封鎖，從目標貼文容器提取 cdninstagram / fbcdn / giphy 媒體，
+    過濾頭像 (profile_pic / s150x150) 與小圖示
+  • 第二層（標準頁內嵌 JSON）：遞迴解析 <script type="application/json">，支援 carousel_media、
+    image_versions2、video_versions、giphy_media_info 及 text_fragments inline_sticker，
+    並精準鎖定目標 post_code（兼容回覆貼文）及樓主自回串
+  • 第三層（詳細 Debug Log）：當兩層都抓唔到媒體時，清楚記錄每層 HTTP status、最終 URL、HTML 長度同 login wall 狀態
 """
 
 from __future__ import annotations
 
 import gc
+import html as html_lib
 import json
 import logging
 import re
+import socket
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 logger = logging.getLogger("sticker_bot.threads_scraper")
 
 # 支援：
 #   https://www.threads.net/@username/post/CODE?xmt=...
-#   https://www.threads.com/@username/post/CODE
+#   https://www.threads.com/@username/post/CODE/embed
 #   https://threads.net/t/CODE
-#   https://threads.com/t/CODE?xmt=...
+#   https://www.threads.com/share/CODE
 THREADS_URL_RE = re.compile(
     r"https?://(?:www\.|m\.)?threads\.(?:net|com)/"
-    r"(?:@(?P<username>[A-Za-z0-9._]+)/post/(?P<code>[A-Za-z0-9_-]+)"
-    r"|t/(?P<short_code>[A-Za-z0-9_-]+))"
+    r"(?:@(?P<username>[A-Za-z0-9._]+)/post/(?P<code>[A-Za-z0-9_-]+)(?:/embed)?"
+    r"|t/(?P<short_code>[A-Za-z0-9_-]+)"
+    r"|share/(?P<share_code>[A-Za-z0-9_-]+))"
     r"(?:[/?#][^\s]*)?",
     re.IGNORECASE,
 )
@@ -41,6 +47,18 @@ JSON_SCRIPT_RE = re.compile(
     r'<script[^>]*type=["\']application/json["\'][^>]*>(.*?)</script>',
     re.IGNORECASE | re.DOTALL,
 )
+
+CANONICAL_LINK_RE = re.compile(
+    r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+
+OG_URL_META_RE = re.compile(
+    r'<meta[^>]+property=["\']og:url["\'][^>]+content=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+
+GIPHY_ID_RE = re.compile(r"/media/(?:v1\.[^/]+/)?([A-Za-z0-9_-]+)/[^/?#]+", re.IGNORECASE)
 
 MAX_DOWNLOAD_BYTES = 30 * 1024 * 1024  # 單檔上限 30MB，保護 512MB RAM
 
@@ -53,6 +71,11 @@ BROWSER_HEADERS = {
     "Sec-Fetch-Site": "none",
     "Sec-Fetch-User": "?1",
     "Upgrade-Insecure-Requests": "1",
+}
+
+MEDIA_DOWNLOAD_HEADERS = {
+    "Accept": "image/avif,image/webp,image/apng,image/*,video/*,*/*;q=0.8",
+    "Referer": "https://www.threads.com/",
 }
 
 
@@ -103,27 +126,41 @@ class ThreadsScrapeResult:
 
 
 # ---------------------------------------------------------------------------
-# URL 解析工具
+# URL 標準化與解析工具
 # ---------------------------------------------------------------------------
 def extract_threads_url(text: str) -> str | None:
     """由訊息文字中抽出第一條 Threads 帖文連結。"""
     match = THREADS_URL_RE.search(text or "")
     if not match:
         return None
-    # 去掉結尾常見標點符號
     return match.group(0).rstrip(".,)!?\"'」）】》")
 
 
 def parse_threads_url(url: str) -> tuple[str | None, str] | None:
-    """解析 Threads 連結，回傳 (username_or_None, shortcode)。"""
+    """解析 Threads 連結，回傳 (username_or_None, post_or_short_code)。"""
     match = THREADS_URL_RE.search(url or "")
     if not match:
         return None
     username = match.group("username")
-    code = match.group("code") or match.group("short_code")
+    code = match.group("code") or match.group("short_code") or match.group("share_code")
     if not code:
         return None
     return (username, code)
+
+
+def is_share_or_short_url(url: str) -> bool:
+    """判斷連結係咪 /share/... 或 /t/... 短網址（需要追蹤跳轉以取得 @username/post/code）。"""
+    path = urlsplit(url or "").path.lower()
+    return path.startswith("/share/") or path.startswith("/t/")
+
+
+def strip_query_params(url: str) -> str:
+    """清除 URL 後面所有 query parameters 與 fragment，並移除結尾 /embed 或 /。"""
+    parts = urlsplit((url or "").strip())
+    clean_path = parts.path.rstrip("/")
+    if clean_path.lower().endswith("/embed"):
+        clean_path = clean_path[:-6].rstrip("/")
+    return urlunsplit((parts.scheme or "https", parts.netloc, clean_path, "", ""))
 
 
 def _canonical_url_key(url: str) -> str:
@@ -132,8 +169,357 @@ def _canonical_url_key(url: str) -> str:
     return f"{parsed.netloc}{parsed.path}"
 
 
+def _extract_giphy_id(url: str) -> str:
+    """從 Giphy CDN URL 抽出穩定 sticker ID，避免因 v1 token 唔同而重覆。"""
+    parsed = urlparse(url)
+    if "giphy.com" not in (parsed.netloc or "").lower():
+        return ""
+    match = GIPHY_ID_RE.search(parsed.path or "")
+    return match.group(1) if match else ""
+
+
 # ---------------------------------------------------------------------------
-# 媒體候選選擇與 Schema-Resilient JSON Walker
+# IPv4 HTTP Session & 瞬斷重試（curl_cffi 懶載入）
+# ---------------------------------------------------------------------------
+def _resolve_ipv4_entries(hosts: list[str] | None) -> list[str]:
+    """用系統 socket.getaddrinfo 預先解析 IPv4，避開 libcurl c-ares DNS 超時。"""
+    if not hosts:
+        return []
+    entries: list[str] = []
+    seen: set[str] = set()
+    for host in hosts:
+        clean_host = (host or "").strip().lower()
+        if not clean_host or clean_host in seen:
+            continue
+        seen.add(clean_host)
+        try:
+            infos = socket.getaddrinfo(clean_host, 443, socket.AF_INET, socket.SOCK_STREAM)
+            if infos:
+                ip = infos[0][4][0]
+                entries.append(f"{clean_host}:443:{ip}")
+        except OSError:
+            continue
+    return entries
+
+
+def _create_session(resolve_hosts: list[str] | None = None):
+    """建立使用 Chrome TLS 指紋並強制 IPv4 解析嘅 curl_cffi Session。"""
+    from curl_cffi import CurlOpt, requests as cffi_requests  # 懶載入
+
+    curl_opts: dict[Any, Any] = {CurlOpt.IPRESOLVE: 1}
+    resolved = _resolve_ipv4_entries(resolve_hosts)
+    if resolved:
+        curl_opts[CurlOpt.RESOLVE] = resolved
+
+    return cffi_requests.Session(
+        impersonate="chrome",
+        curl_options=curl_opts,
+    )
+
+
+def _get_with_retry(
+    session,
+    url: str,
+    headers: dict[str, str],
+    timeout: float,
+    allow_redirects: bool = True,
+    attempts: int = 3,
+    stream: bool = False,
+):
+    """對 DNS / 網絡瞬斷重試最多 attempts 次（短暫退避 0.5s）。"""
+    last_exc: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return session.get(
+                url,
+                headers=headers,
+                timeout=timeout,
+                allow_redirects=allow_redirects,
+                stream=stream,
+            )
+        except Exception as e:
+            last_exc = e
+            if attempt < attempts:
+                logger.debug("Threads 請求瞬斷重試 %d/%d (%s): %s", attempt, attempts, url, e)
+                time.sleep(0.5 * attempt)
+    assert last_exc is not None
+    raise last_exc
+
+
+def resolve_threads_url(url: str, session, timeout: float = 20.0) -> tuple[str, str | None, str]:
+    """
+    標準化 Threads 網址：
+      • 若為 /share/... 或 /t/...，先追蹤跳轉（及讀取 canonical / og:url）取得完整路徑
+      • 清除所有 query parameters（?hpir=...&http_ref=...）
+      • 回傳 (clean_standard_url, username_or_None, post_code)
+    """
+    parsed = parse_threads_url(url)
+    if not parsed:
+        raise ThreadsScraperError("連結格式唔正確，請貼上完整嘅 Threads 帖文連結。")
+
+    hint_username, target_code = parsed
+    if is_share_or_short_url(url) or not hint_username:
+        try:
+            resp = _get_with_retry(
+                session,
+                url,
+                headers=BROWSER_HEADERS,
+                timeout=timeout,
+                allow_redirects=True,
+            )
+            final_url = str(getattr(resp, "url", url) or url)
+            resolved = parse_threads_url(final_url)
+            if resolved and resolved[0]:
+                hint_username, target_code = resolved
+            else:
+                html_snippet = (resp.text or "")[:30000]
+                for pattern in (CANONICAL_LINK_RE, OG_URL_META_RE):
+                    m = pattern.search(html_snippet)
+                    if m:
+                        cand_url = html_lib.unescape(m.group(1))
+                        cand_parsed = parse_threads_url(cand_url)
+                        if cand_parsed and cand_parsed[0]:
+                            hint_username, target_code = cand_parsed
+                            final_url = cand_url
+                            break
+            clean = strip_query_params(final_url)
+            if hint_username and target_code:
+                clean = f"https://www.threads.com/@{hint_username}/post/{target_code}"
+            return clean, hint_username, target_code
+        except Exception as e:
+            logger.warning("追蹤短網址 %s 失敗，將使用原網址清理後重試：%s", url, e)
+
+    clean = strip_query_params(url)
+    if hint_username and target_code:
+        clean = f"https://www.threads.com/@{hint_username}/post/{target_code}"
+    return clean, hint_username, target_code
+
+
+# ---------------------------------------------------------------------------
+# 第一層：/embed 公開嵌入頁解析器
+# ---------------------------------------------------------------------------
+def _is_allowed_media_host(url: str) -> bool:
+    host = (urlparse(url).netloc or "").lower().split(":")[0]
+    if not host:
+        return False
+    return (
+        host == "cdninstagram.com"
+        or host.endswith(".cdninstagram.com")
+        or host == "fbcdn.net"
+        or host.endswith(".fbcdn.net")
+        or host == "giphy.com"
+        or host.endswith(".giphy.com")
+    )
+
+
+def _is_avatar_or_icon_url(url: str) -> bool:
+    lower = (url or "").lower()
+    avatar_markers = (
+        "profile_pic",
+        "s150x150",
+        "s100x100",
+        "s64x64",
+        "s32x32",
+        "/rsrc.php",
+        "static.cdninstagram.com",
+        "static.xx.fbcdn.net",
+        "/t51.2885-19/",
+        "/t51.82787-19/",
+        "/t51.89012-19/",
+    )
+    return any(marker in lower for marker in avatar_markers)
+
+
+def _pick_highest_srcset(srcset: str) -> str | None:
+    """從 HTML srcset 抽出寬度最大嘅候選圖片 URL。"""
+    if not srcset:
+        return None
+    best_url = ""
+    best_score = -1.0
+    for part in srcset.split(","):
+        tokens = part.strip().split()
+        if not tokens:
+            continue
+        candidate_url = html_lib.unescape(tokens[0])
+        if not candidate_url.startswith("http"):
+            continue
+        score = 0.0
+        if len(tokens) > 1:
+            desc = tokens[1].lower()
+            if desc.endswith("w") and desc[:-1].isdigit():
+                score = float(desc[:-1])
+            elif desc.endswith("x"):
+                try:
+                    score = float(desc[:-1]) * 1000.0
+                except ValueError:
+                    score = 0.0
+        if score > best_score or not best_url:
+            best_score = score
+            best_url = candidate_url
+    return best_url or None
+
+
+def _media_type_for_url(url: str, default: str = "image") -> str:
+    path = (urlparse(url).path or "").lower()
+    if path.endswith((".mp4", ".mov", ".webm", ".gif")):
+        return "video"
+    return default
+
+
+def _select_embed_target_container(selector, hint_username: str | None):
+    """
+    喺 /embed 頁面入面隔離目標貼文容器，避免抓到上級主帖或其他路人內容：
+      1. 優先揀 div.OuterContainer.OuterContainerFull
+      2. 其次比對頭像 alt 或文字符合 hint_username 嘅 OuterContainer
+      3. 否則揀最後一個 OuterContainer，再退回 body
+    """
+    full_containers = selector.css("div.OuterContainer.OuterContainerFull")
+    if full_containers:
+        if hint_username:
+            hint_lower = hint_username.lower()
+            for container in full_containers:
+                alts = [a.lower() for a in container.css("img::attr(alt)").getall() if a]
+                if any(a == hint_lower for a in alts):
+                    return container
+        return full_containers[-1]
+
+    containers = selector.css("div.OuterContainer")
+    if containers:
+        if hint_username:
+            hint_lower = hint_username.lower()
+            for container in containers:
+                alts = [a.lower() for a in container.css("img::attr(alt)").getall() if a]
+                if any(a == hint_lower for a in alts):
+                    return container
+        return containers[-1]
+
+    body = selector.css("body")
+    return body[0] if body else selector
+
+
+def parse_threads_embed_html(
+    html_text: str,
+    target_url: str,
+    target_code: str,
+    hint_username: str | None = None,
+) -> ThreadsScrapeResult:
+    """
+    第一層解析器：由 /embed 公開嵌入頁提取目標貼文嘅高畫質圖片 / 影片 / Inline Sticker。
+    過濾頭像 (profile_pic / s150x150)、小圖示同非目標貼文內容。
+    """
+    from parsel import Selector  # 懶載入
+
+    selector = Selector(text=html_text)
+    container = _select_embed_target_container(selector, hint_username)
+
+    op_username = (hint_username or "").strip()
+    if not op_username:
+        avatar_alt = container.css("div.AvatarContainer img::attr(alt)").get()
+        if avatar_alt:
+            op_username = avatar_alt.strip()
+
+    items: list[ThreadsMediaItem] = []
+    seen_media_keys: set[str] = set()
+
+    def _register_item(item: ThreadsMediaItem) -> None:
+        url_key = _canonical_url_key(item.url)
+        id_key = f"{item.media_type}:{item.media_id}" if item.media_id else ""
+        if url_key in seen_media_keys or (id_key and id_key in seen_media_keys):
+            return
+        seen_media_keys.add(url_key)
+        if id_key:
+            seen_media_keys.add(id_key)
+        items.append(item)
+
+    # 1) 先收集 <video> 與 <source>
+    for video_el in container.css("video"):
+        poster = html_lib.unescape(video_el.attrib.get("poster", "") or "").strip()
+        if poster:
+            seen_media_keys.add(_canonical_url_key(poster))
+
+        video_urls: list[str] = []
+        vsrc = html_lib.unescape(video_el.attrib.get("src", "") or "").strip()
+        if vsrc.startswith("http"):
+            video_urls.append(vsrc)
+        for src_el in video_el.css("source"):
+            ssrc = html_lib.unescape(src_el.attrib.get("src", "") or "").strip()
+            if ssrc.startswith("http"):
+                video_urls.append(ssrc)
+
+        for vurl in video_urls:
+            if not _is_allowed_media_host(vurl) or _is_avatar_or_icon_url(vurl):
+                continue
+            _register_item(
+                ThreadsMediaItem(
+                    media_type="video",
+                    url=vurl,
+                    preview_url=poster or None,
+                )
+            )
+            break
+
+    # 2) 再收集 <img>（排除頭像 / Logo / 小圖示，支援一般貼圖照片同 InlineSticker GIF）
+    for img_el in container.css("img"):
+        ancestor_classes = " ".join(
+            img_el.xpath(
+                "ancestor::*[not(contains(@class, 'OuterContainer')) and not(contains(@class, 'EmbedContainer'))]/@class"
+            ).getall()
+        ).lower()
+        img_class = (img_el.attrib.get("class") or "").lower()
+        if any(
+            marker in ancestor_classes or marker in img_class
+            for marker in ("avatar", "profilepic", "logo", "badge", "icon")
+        ):
+            continue
+
+        srcset = img_el.attrib.get("srcset") or ""
+        raw_src = html_lib.unescape(img_el.attrib.get("src", "") or "").strip()
+        chosen_url = _pick_highest_srcset(srcset) or raw_src
+        if not chosen_url or not chosen_url.startswith("http"):
+            continue
+        if not _is_allowed_media_host(chosen_url) or _is_avatar_or_icon_url(chosen_url):
+            continue
+
+        is_inline_sticker = (
+            "inlinesticker" in img_class
+            or "giphy.com" in (urlparse(chosen_url).netloc or "").lower()
+        )
+        if not is_inline_sticker:
+            # 過濾極小圖示（明確標記寬或高 <= 64）
+            try:
+                w_attr = int(img_el.attrib.get("width", "0") or 0)
+                h_attr = int(img_el.attrib.get("height", "0") or 0)
+            except ValueError:
+                w_attr, h_attr = 0, 0
+            if (0 < w_attr <= 64) or (0 < h_attr <= 64):
+                continue
+
+        giphy_id = _extract_giphy_id(chosen_url)
+        media_id = f"giphy:{giphy_id}" if giphy_id else ""
+        media_type = _media_type_for_url(chosen_url, default="image") if is_inline_sticker else "image"
+
+        _register_item(
+            ThreadsMediaItem(
+                media_type=media_type,
+                url=chosen_url,
+                media_id=media_id,
+            )
+        )
+
+    del selector
+    gc.collect()
+    return ThreadsScrapeResult(
+        url=target_url,
+        shortcode=target_code,
+        op_username=op_username or "threads",
+        items=items,
+        main_post_count=len(items),
+        self_reply_count=0,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 第二層：標準頁內嵌 JSON（Schema-Resilient Walker）
 # ---------------------------------------------------------------------------
 def _pick_best_candidate(candidates: Any) -> tuple[str, int, int] | None:
     """由 image_versions2.candidates 或 video_versions 挑選最高解像度 URL。"""
@@ -162,8 +548,63 @@ def _pick_best_candidate(candidates: Any) -> tuple[str, int, int] | None:
     return best_url, best_w, best_h
 
 
+def _extract_inline_stickers(node: dict[str, Any], from_self_reply: bool) -> list[ThreadsMediaItem]:
+    """抽出 text_post_app_info.text_fragments 入面嘅 Giphy Inline Stickers 同 giphy_media_info。"""
+    items: list[ThreadsMediaItem] = []
+
+    giphy_info = node.get("giphy_media_info")
+    if isinstance(giphy_info, dict):
+        images = giphy_info.get("images")
+        if isinstance(images, dict):
+            for key in ("original", "fixed_height", "downsized_large", "fixed_width"):
+                variant = images.get(key)
+                if isinstance(variant, dict):
+                    gurl = variant.get("mp4") or variant.get("webp") or variant.get("url")
+                    if isinstance(gurl, str) and gurl.startswith("http"):
+                        gid = str(giphy_info.get("id") or _extract_giphy_id(gurl) or "")
+                        items.append(
+                            ThreadsMediaItem(
+                                media_type=_media_type_for_url(gurl, default="video"),
+                                url=gurl,
+                                width=int(variant.get("width") or 0),
+                                height=int(variant.get("height") or 0),
+                                media_id=f"giphy:{gid}" if gid else "",
+                                from_self_reply=from_self_reply,
+                            )
+                        )
+                        break
+
+    tpai = node.get("text_post_app_info")
+    if isinstance(tpai, dict):
+        tf = tpai.get("text_fragments")
+        fragments = tf.get("fragments") if isinstance(tf, dict) else None
+        if isinstance(fragments, list):
+            for frag in fragments:
+                if not isinstance(frag, dict):
+                    continue
+                if frag.get("fragment_type") != "inline_sticker":
+                    continue
+                sticker_obj = frag.get("inline_sticker_fragment")
+                if not isinstance(sticker_obj, dict):
+                    continue
+                surl = sticker_obj.get("sticker_url")
+                if not isinstance(surl, str) or not surl.startswith("http"):
+                    continue
+                sid = str(sticker_obj.get("sticker_id") or _extract_giphy_id(surl) or "")
+                items.append(
+                    ThreadsMediaItem(
+                        media_type=_media_type_for_url(surl, default="image"),
+                        url=surl,
+                        media_id=f"giphy:{sid}" if sid else "",
+                        from_self_reply=from_self_reply,
+                    )
+                )
+
+    return items
+
+
 def _extract_media_from_node(node: dict[str, Any], from_self_reply: bool) -> list[ThreadsMediaItem]:
-    """從單一貼文或 carousel 節點抽出圖片 / 影片清單。"""
+    """從單一貼文或 carousel 節點抽出圖片 / 影片 / Inline Sticker 清單。"""
     items: list[ThreadsMediaItem] = []
 
     carousel = node.get("carousel_media")
@@ -175,6 +616,7 @@ def _extract_media_from_node(node: dict[str, Any], from_self_reply: bool) -> lis
             return items
 
     items.extend(_extract_single_media_object(node, from_self_reply))
+    items.extend(_extract_inline_stickers(node, from_self_reply))
     return items
 
 
@@ -249,7 +691,15 @@ def _looks_like_post_dict(obj: dict[str, Any]) -> bool:
     has_identity = any(k in obj for k in ("code", "pk", "id"))
     has_post_signals = any(
         k in obj
-        for k in ("carousel_media", "image_versions2", "video_versions", "caption", "user")
+        for k in (
+            "carousel_media",
+            "image_versions2",
+            "video_versions",
+            "text_post_app_info",
+            "giphy_media_info",
+            "caption",
+            "user",
+        )
     )
     return has_identity and has_post_signals
 
@@ -261,7 +711,7 @@ def _walk_collect_posts(
 ) -> None:
     """
     遞迴走訪任意 JSON 結構，優先按 thread_items 順序收集貼文物件，
-    同時兼容直接內嵌嘅 post 物件，避免依賴脆弱嘅固定巢狀路徑。
+    同時兼容直接內嵌嘅 post / media 物件，避免依賴脆弱嘅固定巢狀路徑。
     """
     if isinstance(data, list):
         for elem in data:
@@ -276,7 +726,6 @@ def _walk_collect_posts(
         return
     seen_obj_ids.add(obj_id)
 
-    # 若有 thread_items，按順序先收集入面嘅 post
     thread_items = data.get("thread_items")
     if isinstance(thread_items, list):
         for ti in thread_items:
@@ -286,17 +735,14 @@ def _walk_collect_posts(
                     collected_posts.append(post)
                 elif _looks_like_post_dict(ti):
                     collected_posts.append(ti)
-                # 仍然遞迴檢查其他子欄位（例如 reply_threads）
                 for k, v in ti.items():
                     if k != "post":
                         _walk_collect_posts(v, collected_posts, seen_obj_ids)
 
-    # 亦處理直接包住 "post" 嘅節點（例如 quoted / root node）
     direct_post = data.get("post")
     if isinstance(direct_post, dict) and _looks_like_post_dict(direct_post):
         collected_posts.append(direct_post)
 
-    # 若節點本身就係 post（帶 code 與 media/user）
     if "code" in data and _looks_like_post_dict(data):
         collected_posts.append(data)
 
@@ -314,33 +760,30 @@ def extract_media_from_payloads(
     hint_username: str | None = None,
 ) -> ThreadsScrapeResult:
     """
-    從多個解析後嘅 JSON payload 抽出主帖與樓主自回串媒體，並過濾其他留言者與去重。
+    從多個解析後嘅 JSON payload 抽出目標貼文（優先鎖定 target_code）與樓主自回串媒體，
+    並過濾其他留言者與去重。
     """
     all_posts: list[dict[str, Any]] = []
     seen_obj_ids: set[int] = set()
     for payload in payloads:
         _walk_collect_posts(payload, all_posts, seen_obj_ids)
 
-    # 按 post pk / code 去重並保持原有出現次序
     unique_posts: list[dict[str, Any]] = []
     seen_post_keys: set[str] = set()
     for post in all_posts:
         pkey = str(post.get("code") or post.get("pk") or post.get("id") or "")
-        if not pkey:
-            continue
-        if pkey in seen_post_keys:
+        if not pkey or pkey in seen_post_keys:
             continue
         seen_post_keys.add(pkey)
         unique_posts.append(post)
 
-    # 搵出主帖（優先符合 URL shortcode）
+    # 優先精準鎖定目標 shortcode（兼容回覆貼文，唔會抓錯上級 root post）
     root_post: dict[str, Any] | None = None
     for post in unique_posts:
         if str(post.get("code") or "") == target_code:
             root_post = post
             break
     if root_post is None and unique_posts:
-        # 後備：若 shortcode 經過轉址改變，取第一個符合 hint_username 或首帖
         if hint_username:
             for post in unique_posts:
                 if _get_post_username(post).lower() == hint_username.lower():
@@ -375,13 +818,13 @@ def extract_media_from_payloads(
             else:
                 main_post_count += 1
 
-    # 1) 先收主帖媒體
+    # 1) 目標貼文 / 回覆媒體
     root_key = ""
     if root_post is not None:
         root_key = str(root_post.get("code") or root_post.get("pk") or root_post.get("id") or "")
         _add_items(_extract_media_from_node(root_post, from_self_reply=False), is_reply=False)
 
-    # 2) 再收樓主自回串媒體（嚴格比對 user.username == op_username，忽略其他留言者）
+    # 2) 同作者自回串媒體（嚴格比對 user.username == op_username，忽略其他用戶）
     if op_username:
         op_lower = op_username.lower()
         for post in unique_posts:
@@ -410,7 +853,7 @@ def parse_threads_html(
     target_code: str,
     hint_username: str | None = None,
 ) -> ThreadsScrapeResult:
-    """從 Threads HTML 抽出所有 <script type='application/json'> 並解析媒體。"""
+    """從標準 Threads HTML 抽出所有 <script type='application/json'> 並解析媒體。"""
     raw_scripts: list[str] = []
     try:
         from parsel import Selector  # 懶載入
@@ -427,11 +870,16 @@ def parse_threads_html(
     payloads: list[Any] = []
     for raw in raw_scripts:
         raw_stripped = raw.strip()
-        if not raw_stripped or (
-            "image_versions2" not in raw_stripped
-            and "video_versions" not in raw_stripped
-            and "thread_items" not in raw_stripped
-            and "RelayPrefetchedStreamCache" not in raw_stripped
+        if not raw_stripped:
+            continue
+        if not (
+            "image_versions2" in raw_stripped
+            or "video_versions" in raw_stripped
+            or "thread_items" in raw_stripped
+            or "RelayPrefetchedStreamCache" in raw_stripped
+            or "inline_sticker" in raw_stripped
+            or "giphy_media_info" in raw_stripped
+            or (target_code and target_code in raw_stripped)
         ):
             continue
         try:
@@ -451,13 +899,13 @@ def parse_threads_html(
 
 
 # ---------------------------------------------------------------------------
-# 網絡擷取與串流下載（curl_cffi 懶載入）
+# 第三層：Login Wall 偵測、三層編排與 Debug Log
 # ---------------------------------------------------------------------------
 def _looks_like_login_wall(html_text: str, final_url: str) -> bool:
     lower_url = (final_url or "").lower()
     if "/login" in lower_url or "accounts/login" in lower_url:
         return True
-    sample = html_text[:60000].lower()
+    sample = (html_text or "")[:60000].lower()
     login_markers = (
         '"is_private":true',
         '"login_required":true',
@@ -469,97 +917,299 @@ def _looks_like_login_wall(html_text: str, final_url: str) -> bool:
     return any(marker in sample for marker in login_markers)
 
 
+def _looks_like_not_found(html_text: str, status_code: int) -> bool:
+    if status_code == 404:
+        return True
+    sample = (html_text or "")[:60000].lower()
+    return "page isn't available" in sample or "無法顯示此頁面" in sample
+
+
 def scrape_threads_post(url: str, timeout: float = 20.0) -> ThreadsScrapeResult:
     """
-    擷取公開 Threads 帖文媒體（同步函數，建議於 asyncio.to_thread 中執行）。
-    遇到登入牆 / 私人帳號 / 404 會拋出帶清晰中文訊息嘅例外。
+    三層備援抓取公開 Threads 帖文媒體（同步函數，建議於 asyncio.to_thread 中執行）：
+      1. 網址標準化：支援 /share/、/t/、清除 ?query parameters
+      2. 第一層：/embed 公開嵌入頁（最抗封鎖）
+      3. 第二層：標準頁內嵌 JSON（threads.com 失敗或無結果時補試 threads.net）
+      4. 第三層：記錄詳細 Debug Log（HTTP status、最終 URL、HTML 長度、login wall）
     """
-    parsed = parse_threads_url(url)
-    if not parsed:
-        raise ThreadsScraperError("連結格式唔正確，請貼上完整嘅 Threads 帖文連結。")
-    hint_username, target_code = parsed
+    attempts_log: list[dict[str, Any]] = []
+    hosts_to_resolve = ["www.threads.com", "www.threads.net"]
+    input_host = urlparse(url).hostname
+    if input_host:
+        hosts_to_resolve.append(input_host)
 
-    from curl_cffi import requests as cffi_requests  # 懶載入
-
-    try:
-        resp = cffi_requests.get(
-            url,
-            impersonate="chrome",
-            headers=BROWSER_HEADERS,
-            timeout=timeout,
-            allow_redirects=True,
+    with _create_session(resolve_hosts=hosts_to_resolve) as session:
+        clean_url, hint_username, target_code = resolve_threads_url(
+            url, session, timeout=timeout
         )
-    except Exception as e:
-        logger.warning("擷取 Threads 頁面失敗：%s", e)
-        raise ThreadsScraperError(f"未能連線到 Threads，請稍後再試（{e}）。") from e
 
-    final_url = str(getattr(resp, "url", url) or url)
-    status_code = int(getattr(resp, "status_code", 0) or 0)
-    html_text = resp.text or ""
+        # ---- 第一層：/embed 公開嵌入頁 ----
+        if hint_username and target_code:
+            embed_candidates = [
+                f"https://www.threads.com/@{hint_username}/post/{target_code}/embed",
+                f"https://www.threads.net/@{hint_username}/post/{target_code}/embed",
+            ]
+            for idx, embed_url in enumerate(embed_candidates):
+                try:
+                    resp = _get_with_retry(
+                        session,
+                        embed_url,
+                        headers=BROWSER_HEADERS,
+                        timeout=timeout,
+                        allow_redirects=True,
+                    )
+                    status_code = int(getattr(resp, "status_code", 0) or 0)
+                    final_url = str(getattr(resp, "url", embed_url) or embed_url)
+                    html_text = resp.text or ""
+                    login_wall = _looks_like_login_wall(html_text, final_url)
+                    not_found = _looks_like_not_found(html_text, status_code)
 
-    if status_code == 404:
-        raise ThreadsNotFoundError("❌ 搵唔到呢條 Threads 帖文（404），帖文可能已被刪除或連結有誤。")
-    if status_code in (401, 403):
-        raise ThreadsAccessError(
-            "🔒 Threads 拒絕存取或要求登入。請確認帖文係**公開**（唔係私人帳號），而且免登入可以睇到。"
-        )
-    if status_code >= 400:
-        raise ThreadsScraperError(f"⚠️ Threads 伺服器回傳錯誤（HTTP {status_code}），請稍後再試。")
+                    if status_code < 400 and html_text:
+                        embed_res = parse_threads_embed_html(
+                            html_text,
+                            target_url=clean_url,
+                            target_code=target_code,
+                            hint_username=hint_username,
+                        )
+                        attempts_log.append({
+                            "layer": f"embed[{idx}]",
+                            "url": embed_url,
+                            "status": status_code,
+                            "final_url": final_url,
+                            "html_len": len(html_text),
+                            "login_wall": login_wall,
+                            "not_found": not_found,
+                            "items": len(embed_res.items),
+                            "error": None,
+                        })
+                        if embed_res.items:
+                            logger.info(
+                                "Threads 第一層 (/embed) 成功：%s → %d 個媒體（HTML=%d）",
+                                embed_url,
+                                len(embed_res.items),
+                                len(html_text),
+                            )
+                            del html_text, resp
+                            gc.collect()
+                            return embed_res
+                        del html_text, resp
+                        gc.collect()
+                        # 若 threads.com/embed 200 OK 但 0 個媒體，直接進入第二層 JSON
+                        break
 
-    # 若轉址後有更完整嘅 @username/post/CODE，更新解析結果
-    redirected_parsed = parse_threads_url(final_url)
-    if redirected_parsed:
-        r_user, r_code = redirected_parsed
-        hint_username = r_user or hint_username
-        target_code = r_code or target_code
+                    attempts_log.append({
+                        "layer": f"embed[{idx}]",
+                        "url": embed_url,
+                        "status": status_code,
+                        "final_url": final_url,
+                        "html_len": len(html_text),
+                        "login_wall": login_wall,
+                        "not_found": not_found,
+                        "items": 0,
+                        "error": f"HTTP {status_code}",
+                    })
+                    del html_text, resp
+                    gc.collect()
+                except Exception as e:
+                    attempts_log.append({
+                        "layer": f"embed[{idx}]",
+                        "url": embed_url,
+                        "status": 0,
+                        "final_url": embed_url,
+                        "html_len": 0,
+                        "login_wall": False,
+                        "not_found": False,
+                        "items": 0,
+                        "error": str(e),
+                    })
 
-    result = parse_threads_html(
-        html_text,
-        target_url=final_url,
-        target_code=target_code,
-        hint_username=hint_username,
+        # ---- 第二層：標準頁內嵌 JSON（threads.com 失敗或無結果時補試 threads.net） ----
+        std_candidates = [clean_url]
+        if "://www.threads.com/" in clean_url:
+            std_candidates.append(clean_url.replace("://www.threads.com/", "://www.threads.net/", 1))
+        elif "://www.threads.net/" in clean_url:
+            std_candidates.append(clean_url.replace("://www.threads.net/", "://www.threads.com/", 1))
+
+        last_result: ThreadsScrapeResult | None = None
+        for idx, std_url in enumerate(std_candidates):
+            try:
+                resp = _get_with_retry(
+                    session,
+                    std_url,
+                    headers=BROWSER_HEADERS,
+                    timeout=timeout,
+                    allow_redirects=True,
+                )
+                status_code = int(getattr(resp, "status_code", 0) or 0)
+                final_url = str(getattr(resp, "url", std_url) or std_url)
+                html_text = resp.text or ""
+                login_wall = _looks_like_login_wall(html_text, final_url)
+                not_found = _looks_like_not_found(html_text, status_code)
+
+                if status_code >= 400:
+                    attempts_log.append({
+                        "layer": f"standard[{idx}]",
+                        "url": std_url,
+                        "status": status_code,
+                        "final_url": final_url,
+                        "html_len": len(html_text),
+                        "login_wall": login_wall,
+                        "not_found": not_found,
+                        "items": 0,
+                        "error": f"HTTP {status_code}",
+                    })
+                    del html_text, resp
+                    gc.collect()
+                    continue
+
+                redirected_parsed = parse_threads_url(final_url)
+                eff_user = hint_username
+                eff_code = target_code
+                if redirected_parsed:
+                    r_user, r_code = redirected_parsed
+                    eff_user = r_user or eff_user
+                    eff_code = r_code or eff_code
+
+                std_res = parse_threads_html(
+                    html_text,
+                    target_url=clean_url,
+                    target_code=eff_code,
+                    hint_username=eff_user,
+                )
+                attempts_log.append({
+                    "layer": f"standard[{idx}]",
+                    "url": std_url,
+                    "status": status_code,
+                    "final_url": final_url,
+                    "html_len": len(html_text),
+                    "login_wall": login_wall,
+                    "not_found": not_found,
+                    "items": len(std_res.items),
+                    "error": None,
+                })
+                last_result = std_res
+                del html_text, resp
+                gc.collect()
+
+                if std_res.items:
+                    logger.info(
+                        "Threads 第二層 (標準頁 JSON) 成功：%s → %d 個媒體",
+                        std_url,
+                        len(std_res.items),
+                    )
+                    return std_res
+            except Exception as e:
+                attempts_log.append({
+                    "layer": f"standard[{idx}]",
+                    "url": std_url,
+                    "status": 0,
+                    "final_url": std_url,
+                    "html_len": 0,
+                    "login_wall": False,
+                    "not_found": False,
+                    "items": 0,
+                    "error": str(e),
+                })
+
+    # ---- 第三層：兩層均無媒體 → 印出詳細 Debug Log 並分類回應 ----
+    logger.warning(
+        "Threads 兩層抓取均未找到媒體 | input=%s | clean=%s | attempts=%s",
+        url,
+        clean_url,
+        json.dumps(attempts_log, ensure_ascii=False),
     )
 
-    if not result.items:
-        if _looks_like_login_wall(html_text, final_url):
-            raise ThreadsAccessError(
-                "🔒 呢條 Threads 帖文觸發咗登入牆或屬於私人帳號。\n"
-                "Bot 免登入只能讀取**公開**嘅 Threads 帖文。"
-            )
-        if "page isn't available" in html_text.lower() or "無法顯示此頁面" in html_text:
-            raise ThreadsNotFoundError("❌ 搵唔到呢條 Threads 帖文，可能已被刪除或設為不公開。")
+    if any(a["status"] in (401, 403) or a["login_wall"] for a in attempts_log):
+        raise ThreadsAccessError(
+            "🔒 呢條 Threads 帖文觸發咗登入牆或屬於私人帳號。\n"
+            "Bot 免登入只能讀取**公開**嘅 Threads 帖文。"
+        )
+    if any(a["not_found"] for a in attempts_log):
+        raise ThreadsNotFoundError("❌ 搵唔到呢條 Threads 帖文（404），帖文可能已被刪除或設為不公開。")
+    if attempts_log and all(a["status"] == 0 or a["status"] >= 500 for a in attempts_log):
+        raise ThreadsScraperError("⚠️ 未能連線到 Threads 伺服器，請稍後再試。")
 
-    del html_text, resp
-    gc.collect()
-    return result
+    if last_result is not None:
+        return last_result
+
+    return ThreadsScrapeResult(
+        url=clean_url,
+        shortcode=target_code,
+        op_username=hint_username or "threads",
+    )
 
 
-def download_media_to_path(url: str, dst: Path, timeout: float = 30.0) -> Path:
-    """串流下載單個 Threads 圖片 / 影片到磁碟（64KB chunk，限制最大 30MB）。"""
-    from curl_cffi import requests as cffi_requests  # 懶載入
+def _download_with_httpx(url: str, dst: Path, timeout: float) -> Path:
+    """用 httpx（系統 DNS）作後備串流下載單個媒體。"""
+    import httpx  # 懶載入
 
+    headers = {
+        **MEDIA_DOWNLOAD_HEADERS,
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+    }
     total = 0
-    try:
-        with cffi_requests.get(
-            url,
-            impersonate="chrome",
-            headers={
-                "Accept": "*/*",
-                "Referer": "https://www.threads.net/",
-            },
-            timeout=timeout,
-            stream=True,
-        ) as resp:
+    with httpx.Client(follow_redirects=True, timeout=timeout) as client:
+        with client.stream("GET", url, headers=headers) as resp:
             if resp.status_code >= 400:
                 raise ThreadsScraperError(f"下載媒體失敗（HTTP {resp.status_code}）")
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if ctype.startswith("text/html"):
+                raise ThreadsScraperError("媒體連結回傳 HTML 網頁而非圖片/影片")
             with dst.open("wb") as fh:
-                for chunk in resp.iter_content(chunk_size=65536):
+                for chunk in resp.iter_bytes(chunk_size=65536):
                     if not chunk:
                         continue
                     total += len(chunk)
                     if total > MAX_DOWNLOAD_BYTES:
                         raise ThreadsScraperError("媒體檔案超過 30MB 上限，已略過")
                     fh.write(chunk)
+    return dst
+
+
+def download_media_to_path(url: str, dst: Path, timeout: float = 30.0) -> Path:
+    """串流下載單個 Threads 圖片 / 影片 / GIF 到磁碟（64KB chunk，限制最大 30MB）。"""
+    host = urlparse(url).hostname
+    resolve_hosts = [host] if host else None
+    try:
+        last_exc: Exception | None = None
+        with _create_session(resolve_hosts=resolve_hosts) as session:
+            for attempt in range(1, 3):
+                total = 0
+                try:
+                    with session.get(
+                        url,
+                        headers=MEDIA_DOWNLOAD_HEADERS,
+                        timeout=timeout,
+                        stream=True,
+                    ) as resp:
+                        if resp.status_code >= 400:
+                            raise ThreadsScraperError(f"下載媒體失敗（HTTP {resp.status_code}）")
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        if ctype.startswith("text/html"):
+                            raise ThreadsScraperError("媒體連結回傳 HTML 網頁而非圖片/影片")
+                        with dst.open("wb") as fh:
+                            for chunk in resp.iter_content(chunk_size=65536):
+                                if not chunk:
+                                    continue
+                                total += len(chunk)
+                                if total > MAX_DOWNLOAD_BYTES:
+                                    raise ThreadsScraperError("媒體檔案超過 30MB 上限，已略過")
+                                fh.write(chunk)
+                    return dst
+                except ThreadsScraperError:
+                    dst.unlink(missing_ok=True)
+                    raise
+                except Exception as e:
+                    last_exc = e
+                    dst.unlink(missing_ok=True)
+                    if attempt < 2:
+                        time.sleep(0.5)
+
+        logger.debug("curl_cffi 下載媒體失敗，改用 httpx 後備下載：%s (%s)", url, last_exc)
+        return _download_with_httpx(url, dst, timeout)
     except ThreadsScraperError:
         dst.unlink(missing_ok=True)
         raise
@@ -568,5 +1218,3 @@ def download_media_to_path(url: str, dst: Path, timeout: float = 30.0) -> Path:
         raise ThreadsScraperError(f"下載媒體出錯：{e}") from e
     finally:
         gc.collect()
-
-    return dst

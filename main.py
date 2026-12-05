@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from telegram import (
@@ -86,7 +87,9 @@ STICKER_LINK_RE = re.compile(
 # 輕量 Threads URL 偵測正則（不觸發 curl_cffi / parsel 載入）
 THREADS_URL_DETECT_RE = re.compile(
     r"https?://(?:www\.|m\.)?threads\.(?:net|com)/"
-    r"(?:@[A-Za-z0-9._]+/post/[A-Za-z0-9_-]+|t/[A-Za-z0-9_-]+)"
+    r"(?:@[A-Za-z0-9._]+/post/[A-Za-z0-9_-]+(?:/embed)?"
+    r"|t/[A-Za-z0-9_-]+"
+    r"|share/[A-Za-z0-9_-]+)"
     r"(?:[/?#][^\s]*)?",
     re.IGNORECASE,
 )
@@ -701,11 +704,19 @@ async def handle_threads_url(
     else:
         await status.edit_text(
             f"{summary}\n\n"
-            "<b>步驟 2 / 2：帖文只有影片，請選擇輸出目標</b>",
+            "<b>步驟 2 / 2：帖文只有影片／動態貼圖，請選擇輸出目標</b>",
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
             reply_markup=build_threads_output_keyboard(sess.session_id, has_images=False),
         )
+
+
+def _is_single_frame_gif(path: Path) -> bool:
+    """檢查 .gif 係咪只有 1 格（靜態 GIF 改行靜態圖片流程）。"""
+    from PIL import Image
+
+    with Image.open(path) as im:
+        return getattr(im, "n_frames", 1) <= 1
 
 
 async def run_threads_conversion(
@@ -802,7 +813,13 @@ async def run_threads_conversion(
                         )
 
                     media_type = item["media_type"]
-                    ext = ".mp4" if media_type == "video" else ".img"
+                    url_path = (urlparse(item["url"]).path or "").lower()
+                    if url_path.endswith(".gif"):
+                        ext = ".gif"
+                    elif media_type == "video":
+                        ext = ".mp4"
+                    else:
+                        ext = ".img"
                     raw_path = job_dir / f"raw_{idx:03d}{ext}"
                     clean_png = job_dir / f"clean_{idx:03d}.png"
                     tg_out_path: Path | None = None
@@ -813,8 +830,13 @@ async def run_threads_conversion(
                             threads_scraper.download_media_to_path, item["url"], raw_path
                         )
 
+                        effective_type = media_type
+                        if media_type == "video" and raw_path.suffix == ".gif":
+                            if await asyncio.to_thread(_is_single_frame_gif, raw_path):
+                                effective_type = "image"
+
                         item_succeeded = False
-                        if media_type == "image":
+                        if effective_type == "image":
                             canvas_size = 100 if (need_tg_emoji and not need_wa and not need_tg_sticker) else 512
                             bg_res = await asyncio.to_thread(
                                 bg_remover.process_image_for_sticker,
@@ -852,7 +874,7 @@ async def run_threads_conversion(
                                 wa_files.append(wa_item)
                                 item_succeeded = True
                         else:
-                            # 影片處理
+                            # 影片 / 動態 GIF 處理
                             if tg_uploader is not None:
                                 tg_out_path = job_dir / f"tg_{idx:03d}.webm"
                                 if need_tg_emoji:
